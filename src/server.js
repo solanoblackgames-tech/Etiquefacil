@@ -1587,8 +1587,14 @@ app.get("/vendor/pdfjs/:file", (req, res) => {
 app.get("/api/transfer-lots", requireAuth, requireTransferAccess, async (req, res) => {
   // Sem try/catch, uma falha aqui (ex.: resposta grande demais) derrubava o processo inteiro.
   try {
-    await recordOperatorActivity(req.session.user, "view_transfer_lots");
-    res.json({ lots: await listTransferLots(workspaceUserId(req)) });
+    // Sem busca: só os agrupamentos dos últimos 30 dias e os ainda em andamento (a conta da operação
+    // tinha 5 mil+ e a tela ficava lenta). Com ?q=: busca em todas as datas, até 100 resultados.
+    const search = String(req.query.q || "").trim().slice(0, 100);
+    if (!search) await recordOperatorActivity(req.session.user, "view_transfer_lots");
+    const lots = search
+      ? await listTransferLots(workspaceUserId(req), { query: search })
+      : await listTransferLots(workspaceUserId(req), { recentDays: 30 });
+    res.json({ lots });
   } catch (error) {
     sendError(res, error);
   }

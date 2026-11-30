@@ -4354,11 +4354,47 @@ function transferItemsWithTriageCodeQuery(whereClause, { photos = true } = {}) {
   `;
 }
 
-export async function listTransferLots(userId) {
+/** Situações de agrupamento ainda em andamento: aparecem na lista padrão mesmo quando antigos. */
+const TRANSFER_LOT_ACTIVE_STATUSES = ["open", "checking", "ready_sync", "divergent"];
+const TRANSFER_LOT_SEARCH_LIMIT = 100;
+
+const likePattern = (text) => `%${String(text).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+
+/**
+ * Agrupamentos de uma conta, sem o conteúdo das fotos.
+ * - sem opções: todos (comportamento antigo);
+ * - { recentDays }: criados nos últimos N dias, mais os ainda em andamento de qualquer data;
+ * - { query, limit }: busca em todas as datas por nome/descrição do agrupamento ou SKU/código/EAN/descrição de item.
+ */
+export async function listTransferLots(userId, { recentDays = null, query: search = "", limit = TRANSFER_LOT_SEARCH_LIMIT } = {}) {
   await ensureStore();
+  const searchText = String(search || "").trim();
+  const days = Number(recentDays);
   if (hasPostgres()) {
     await ensureTransferItemWmsColumnsPg();
-    const lots = await query("select * from transfer_lots where user_id = $1 order by created_at desc", [userId]);
+    let lots;
+    if (searchText) {
+      lots = await query(
+        `select tl.* from transfer_lots tl
+         where tl.user_id = $1
+           and (tl.name ilike $2 or tl.descricao ilike $2 or exists (
+             select 1 from transfer_items ti
+             where ti.transfer_lot_id = tl.id
+               and (ti.sku ilike $2 or ti.codigo_ml ilike $2 or ti.ean ilike $2 or ti.descricao ilike $2)))
+         order by tl.created_at desc
+         limit $3`,
+        [userId, likePattern(searchText), Math.max(1, Number(limit) || TRANSFER_LOT_SEARCH_LIMIT)]
+      );
+    } else if (days > 0) {
+      lots = await query(
+        `select * from transfer_lots
+         where user_id = $1 and (created_at > now() - make_interval(days => $2) or status = any($3::text[]))
+         order by created_at desc`,
+        [userId, days, TRANSFER_LOT_ACTIVE_STATUSES]
+      );
+    } else {
+      lots = await query("select * from transfer_lots where user_id = $1 order by created_at desc", [userId]);
+    }
     const lotIds = lots.rows.map((row) => row.id);
     const items = lotIds.length
       ? await query(`${transferItemsWithTriageCodeQuery("ti.transfer_lot_id = any($1::text[])", { photos: false })} order by ti.created_at asc`, [lotIds])
@@ -4370,11 +4406,20 @@ export async function listTransferLots(userId) {
   }
 
   const db = await readDb();
-  return summarizeTransferLots(
-    (db.transferLots || []).filter((lot) => lot.userId === userId).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-    (db.transferItems || []).map(transferItemWithoutPhoto),
-    db.transferDivergenceReports || []
-  );
+  const allItems = db.transferItems || [];
+  let userLots = (db.transferLots || []).filter((lot) => lot.userId === userId).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  if (searchText) {
+    const needle = searchText.toLowerCase();
+    const has = (value) => String(value || "").toLowerCase().includes(needle);
+    userLots = userLots
+      .filter((lot) => has(lot.name) || has(lot.descricao) || allItems.some((item) =>
+        item.transferLotId === lot.id && (has(item.sku) || has(item.codigoMl) || has(item.ean) || has(item.descricao))))
+      .slice(0, Math.max(1, Number(limit) || TRANSFER_LOT_SEARCH_LIMIT));
+  } else if (days > 0) {
+    const since = Date.now() - days * 24 * 60 * 60 * 1000;
+    userLots = userLots.filter((lot) => new Date(lot.createdAt).getTime() > since || TRANSFER_LOT_ACTIVE_STATUSES.includes(lot.status));
+  }
+  return summarizeTransferLots(userLots, allItems.map(transferItemWithoutPhoto), db.transferDivergenceReports || []);
 }
 
 /** Para a lista: tira o conteúdo da foto e diz só se ela existe. */
@@ -7625,7 +7670,24 @@ async function insertTransferItemRows(client, items = []) {
   );
 }
 
-async function ensureTransferItemWmsColumnsPg(target = { query }) {
+/**
+ * Garante as colunas de transfer_items uma vez por processo. Antes rodava 5 ALTER TABLE a cada
+ * abertura da lista ou de um agrupamento; cada ALTER trava a tabela, mesmo quando a coluna já
+ * existe, e enfileirava as bipagens. As mesmas colunas também são criadas no ensureStore.
+ */
+let transferItemWmsColumnsReady = null;
+
+export function ensureTransferItemWmsColumnsPg(target = { query }) {
+  if (!transferItemWmsColumnsReady) {
+    transferItemWmsColumnsReady = addTransferItemWmsColumnsPg(target).catch((error) => {
+      transferItemWmsColumnsReady = null;
+      throw error;
+    });
+  }
+  return transferItemWmsColumnsReady;
+}
+
+async function addTransferItemWmsColumnsPg(target) {
   await target.query(`
     alter table transfer_items add column if not exists wms_location text not null default '';
     alter table transfer_items add column if not exists triage_item_id text;
