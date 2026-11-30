@@ -98,6 +98,7 @@ const state = {
   conferenceSettings: defaultConferenceSettings(),
   priceDisplaySettings: defaultPriceDisplaySettings(),
   triageTransferSettings: defaultTriageTransferSettings(),
+  triageDiagnosisLabels: [],
   labelOptions: {
     autoPrint: localStorage.getItem("etiquefacil.autoPrint") !== "false",
     includePrice: localStorage.getItem("etiquefacil.includePrice") !== "false",
@@ -2705,6 +2706,7 @@ async function showApp(user) {
   state.blingIntegration = null;
   state.blingIntegrationLoaded = false;
   applyUserPermissions(user);
+  await loadTriageDiagnosisLabels();
   const route = parseRoute(window.location.pathname);
   if (route.view === "transferAccept") {
     if (!state.user?.stockTransferAcceptanceAccess) {
@@ -3075,10 +3077,25 @@ async function loadPriceDisplaySettings() {
   }
 }
 
+// Nomes configurados dos laudos, para todo usuario logado (inclusive sem triagem: loja e recebimento).
+async function loadTriageDiagnosisLabels() {
+  try {
+    const response = await api("/api/triage/diagnosis-labels");
+    state.triageDiagnosisLabels = Array.isArray(response.labels) ? response.labels : [];
+  } catch {
+    state.triageDiagnosisLabels = [];
+  }
+}
+
+function syncTriageDiagnosisLabelsFromSettings() {
+  state.triageDiagnosisLabels = (state.triageTransferSettings?.diagnosisOptions || []).map(({ code, label }) => ({ code, label }));
+}
+
 async function loadTriageTransferSettings() {
   try {
     const response = await api("/api/profile/triage-transfer-settings");
     state.triageTransferSettings = normalizeTriageTransferSettings(response.settings);
+    syncTriageDiagnosisLabelsFromSettings();
   } catch {
     state.triageTransferSettings = defaultTriageTransferSettings();
   }
@@ -3125,6 +3142,7 @@ async function saveTriageTransferSettings(event) {
       body: JSON.stringify(payload)
     });
     state.triageTransferSettings = normalizeTriageTransferSettings(response.settings);
+    syncTriageDiagnosisLabelsFromSettings();
     renderTriageTransferSettings();
     renderTriageItems();
     message.style.color = "#0f766e";
@@ -7296,6 +7314,7 @@ async function showTransferReceiveOnly({ transferLotId, publicAccess = true }) {
   $("#transferDetail").innerHTML = '<p class="muted">Carregando agrupamento...</p>';
   try {
     const response = await api(`${transferReceiveApiBase(transferLotId)}`);
+    if (Array.isArray(response.diagnosisLabels) && response.diagnosisLabels.length) state.triageDiagnosisLabels = response.diagnosisLabels;
     const laudo = new URLSearchParams(window.location.search).get("laudo") || "";
     state.pendingTransferConfirmation = null;
     state.transferWmsLaudo = response.lot.wmsEnabled && /^LAB-\d{8}-\d{6}$/.test(laudo)
@@ -14064,6 +14083,10 @@ function triageHistoryOperatorLabel(event) {
 
 function triageDiagnosisConditionLabel(value) {
   const code = String(value || "").trim().toUpperCase();
+  // O codigo do laudo nasce no cadastro e nao muda ao renomear (ex.: OK_COM_DETALHES pode se chamar "Nao Esquenta").
+  // Por isso o nome vem sempre da configuracao da conta; a lista fixa abaixo e so o ultimo recurso.
+  const accountLabel = (state.triageDiagnosisLabels || []).find((item) => String(item.code || "").trim().toUpperCase() === code);
+  if (accountLabel?.label) return accountLabel.label;
   const configured = (state.triageTransferSettings?.diagnosisOptions || []).find((item) => item.code === code);
   if (configured?.label) return configured.label;
   const labels = {
@@ -14076,7 +14099,7 @@ function triageDiagnosisConditionLabel(value) {
     NAO_LIGA: "Nao liga",
     QUEBRADO_DANIFICADO: "Quebrado/danificado"
   };
-  return labels[value] || value || "-";
+  return labels[code] || value || "-";
 }
 
 async function handleTriageDetailChange(event) {
@@ -14395,7 +14418,31 @@ function handleTriageDetailClick(event) {
 
   const printButton = event.target.closest("[data-print-triage-label]");
   if (!printButton) return;
+  const diagnosisForm = $("#triageDetail .triage-diagnosis-form:not(.triage-photo-only-form)");
+  const unsavedMessage = triageUnsavedDiagnosisPrintMessage(diagnosisForm);
+  if (unsavedMessage) {
+    const message = $("#triageDetailMessage");
+    if (message) {
+      message.style.color = "";
+      message.textContent = unsavedMessage;
+    }
+    diagnosisForm.elements.diagnosisCondition.focus();
+    return;
+  }
   printTriageLabel(printButton.dataset.printTriageLabel || "simple");
+}
+
+// A etiqueta imprime o laudo SALVO. Se o operador trocou o diagnostico no select (ex.: de "OK com detalhes"
+// para "RMA") e nao salvou, ou se o salvamento falhou no meio, a impressao sairia com o laudo antigo.
+// Imprimir nao salva sozinho: salvar gera/atualiza a transferencia do Bling.
+function triageUnsavedDiagnosisPrintMessage(form) {
+  const select = form?.elements?.diagnosisCondition;
+  if (!select || select.tagName !== "SELECT" || !isTriageFieldChanged(select)) return "";
+  const selected = String(select.options[select.selectedIndex]?.textContent || "").trim();
+  const saved = String([...select.options].find((option) => option.defaultSelected)?.textContent || "").trim();
+  const change = select.value ? `O diagnostico foi trocado para "${selected}" e ainda nao foi salvo.` : "O diagnostico foi alterado e ainda nao foi salvo.";
+  const savedNote = saved ? ` Do jeito que esta, a etiqueta sairia com "${saved}".` : "";
+  return `${change} Clique em "Salvar diagnostico" antes de imprimir.${savedNote}`;
 }
 
 function triageStatusLabel(item) {
