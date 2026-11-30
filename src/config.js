@@ -4,6 +4,8 @@ import { config as loadDotenv } from "dotenv";
 
 const DEFAULT_PORT = 3000;
 const DEFAULT_DEV_SECRET = "etiquefacil-dev-secret";
+/** Conta "Lucas Solano": a operação JZ Separação atacado / Soldim, acompanhada pelo globalview. */
+const OPERATION_TENANT_ID = "6965ee24-6106-4d8e-a3a4-2273d51b2cd1";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 loadDotenv({ path: path.resolve(__dirname, "../.env") });
@@ -33,6 +35,11 @@ export function buildRuntimeConfig(env = process.env) {
     blingRedirectUri: env.BLING_REDIRECT_URI || "",
     downloadMode: env.DOWNLOAD_MODE || (isProduction ? "browser" : "local"),
     cookieSecure: env.COOKIE_SECURE === undefined ? isProduction : env.COOKIE_SECURE === "true",
-    trustProxy: isProduction ? 1 : 0
+    trustProxy: isProduction ? 1 : 0,
+    globalviewUrl: env.GLOBALVIEW_URL || "",
+    globalviewKey: env.GLOBALVIEW_INGEST_KEY || "",
+    globalviewTenantIds: env.GLOBALVIEW_TENANT_IDS === undefined
+      ? [OPERATION_TENANT_ID]
+      : env.GLOBALVIEW_TENANT_IDS.split(",").map(id => id.trim()).filter(Boolean)
   };
 }
