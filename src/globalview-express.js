@@ -6,24 +6,30 @@
  * - processHandlers: promessa rejeitada sem tratamento e exceção não tratada.
  * Nada aqui pode lançar para a rota nem mudar a resposta.
  */
-import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import { flushGlobalview, track } from "./globalview.js";
 import { actorOf, eventForResponse, inOperation } from "./globalview-events.js";
 
-const requestScope = new AsyncLocalStorage();
+/**
+ * O estado da requisição fica na própria resposta (e não num AsyncLocalStorage):
+ * o multer e outros callbacks perdem o contexto assíncrono, e o sendError sempre tem o res.
+ */
+const SCOPE = Symbol("globalview.scope");
 
 const errorText = err => (err instanceof Error ? err.message : String(err));
 const errorStack = err => (err instanceof Error && err.stack ? err.stack.slice(0, 8000) : undefined);
 
+/**
+ * Montado em /api antes do express.json e da sessão, para ver também as falhas deles
+ * (ex.: banco fora do ar ao carregar a sessão). O usuário vem de rememberSessionUser.
+ */
 export function observeApi({ tenantIds }) {
   return (req, res, next) => {
-    let scope;
     try {
       const started = Date.now();
-      scope = { error: null, bodyError: null };
-      const startUser = req.session?.user ?? null;
+      const scope = { error: null, bodyError: null, startUser: req.session?.user ?? null };
+      res[SCOPE] = scope;
       const requestId = randomUUID();
 
       const originalJson = res.json.bind(res);
@@ -44,7 +50,7 @@ export function observeApi({ tenantIds }) {
               path: String(req.originalUrl || "").split("?")[0],
               routePath: req.route ? `${req.baseUrl || ""}${req.route.path}` : null,
               status: res.statusCode,
-              startUser,
+              startUser: scope.startUser,
               endUser: req.session?.user ?? null,
               params: req.params,
               body: req.body,
@@ -64,16 +70,28 @@ export function observeApi({ tenantIds }) {
       });
     } catch (e) {
       console.warn(`[globalview] observação desligada nesta requisição: ${errorText(e)}`);
-      return next();
     }
-    return requestScope.run(scope, next);
+    return next();
   };
 }
 
-/** Guarda o erro da requisição atual para o evento; fora de uma requisição da /api não faz nada. */
-export function noteApiError(error) {
+/** Logo depois da sessão: guarda quem estava logado no início (o logout apaga a sessão antes do fim). */
+export function rememberSessionUser() {
+  return (req, res, next) => {
+    try {
+      const scope = res[SCOPE];
+      if (scope && !scope.startUser) scope.startUser = req.session?.user ?? null;
+    } catch {
+      // só observação
+    }
+    next();
+  };
+}
+
+/** Guarda o erro da requisição para o evento; sem uma resposta observada não faz nada. */
+export function noteApiError(error, res) {
   try {
-    const scope = requestScope.getStore();
+    const scope = res?.[SCOPE];
     if (scope && !scope.error) scope.error = error;
   } catch {
     // nunca atrapalha o sendError
@@ -166,3 +184,4 @@ export function processHandlers(exit = process.exit) {
     process.off("uncaughtException", onException);
   };
 }
+

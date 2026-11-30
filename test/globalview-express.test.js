@@ -3,7 +3,7 @@ import test from "node:test";
 import express from "express";
 import multer from "multer";
 import { initGlobalview } from "../src/globalview.js";
-import { clientErrorRoute, noteApiError, observeApi, processHandlers } from "../src/globalview-express.js";
+import { clientErrorRoute, noteApiError, observeApi, processHandlers, rememberSessionUser } from "../src/globalview-express.js";
 
 const OP = "6965ee24-6106-4d8e-a3a4-2273d51b2cd1";
 const tenantIds = [OP];
@@ -48,7 +48,7 @@ test("turns a sendError 500 into one error event with the real message", async t
   const url = await start(t, admin, app => {
     app.post("/api/lots/:lotId/fechar", async (_req, res) => {
       await Promise.resolve();
-      noteApiError(new Error("falhou no banco"));
+      noteApiError(new Error("falhou no banco"), res);
       res.status(500).json({ error: "Erro interno do servidor." });
     });
   });
@@ -94,6 +94,7 @@ test("logout keeps the actor after the session is destroyed", async t => {
 test("noteApiError outside a request does nothing", () => {
   const events = capture();
   assert.doesNotThrow(() => noteApiError(new Error("x")));
+  assert.doesNotThrow(() => noteApiError(new Error("x"), {}));
   assert.equal(events.length, 0);
 });
 
@@ -208,4 +209,72 @@ test("an unhandled rejection is sent, then the process exits with code 1", async
   assert.equal(events[0].actorType, "system");
   assert.equal(events[0].action, "process.unhandledRejection");
   assert.equal(events[0].message, "promessa esquecida");
+});
+
+// Revisão final #3 (junto com #1): o multer perde o contexto assíncrono; o erro real tem que chegar mesmo assim.
+test("review #3: keeps the real error on upload routes", async t => {
+  const events = capture();
+  const url = await start(t, admin, app => {
+    app.post("/api/import", multer().single("file"), (_req, res) => {
+      noteApiError(new TypeError("x is undefined"), res);
+      res.status(400).json({ error: "x is undefined" });
+    });
+  });
+  const form = new FormData();
+  form.append("file", new Blob(["a;b"]), "planilha.csv");
+  await fetch(`${url}/api/import`, { method: "POST", body: form });
+  await waitFor(() => events.length === 1);
+  assert.equal(events[0].kind, "error");
+  assert.equal(events[0].message, "x is undefined");
+  assert.match(events[0].stack, /x is undefined/);
+});
+
+/** Como no server.js: observador antes do express.json e da sessão; o usuário é lembrado logo depois da sessão. */
+async function startEarly(t, session, routes) {
+  const app = express();
+  app.use("/api", observeApi({ tenantIds }));
+  app.use(express.json({ limit: "8mb" }));
+  app.use(session);
+  app.use("/api", rememberSessionUser());
+  routes(app);
+  app.use((err, _req, res, _next) => {
+    noteApiError(err, res);
+    res.status(Number(err.status || 400)).json({ error: err.message });
+  });
+  const server = app.listen(0);
+  await new Promise(r => server.once("listening", r));
+  t.after(() => new Promise(r => server.close(r)));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+test("review #2: a failing session store still produces an error event", async t => {
+  const events = capture();
+  const down = (_req, _res, next) => next(Object.assign(new Error("connect ECONNREFUSED 10.0.0.5:5432"), { code: "ECONNREFUSED", syscall: "connect" }));
+  const url = await startEarly(t, down, app => {
+    app.post("/api/lots/:lotId/fechar", (_req, res) => res.json({ ok: true }));
+  });
+  const res = await fetch(`${url}/api/lots/9/fechar`, { method: "POST" });
+  assert.equal(res.status, 400);
+  await waitFor(() => events.length === 1);
+  assert.equal(events[0].kind, "error");
+  assert.equal(events[0].actorType, "anonymous");
+  assert.match(events[0].message, /ECONNREFUSED/);
+});
+
+test("review #2: with the observer before the session, logout still knows who left", async t => {
+  const events = capture();
+  const session = (req, _res, next) => {
+    req.session = { user: admin };
+    next();
+  };
+  const url = await startEarly(t, session, app => {
+    app.post("/api/logout", (req, res) => {
+      delete req.session;
+      res.json({ ok: true });
+    });
+  });
+  await fetch(`${url}/api/logout`, { method: "POST" });
+  await waitFor(() => events.length === 1);
+  assert.equal(events[0].action, "auth.logout");
+  assert.equal(events[0].actorId, "u1");
 });

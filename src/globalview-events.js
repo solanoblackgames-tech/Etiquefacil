@@ -63,6 +63,26 @@ function inputOf(info) {
   return { input: info.body };
 }
 
+const PROGRAMMING_ERRORS = new Set(["TypeError", "ReferenceError", "RangeError", "SyntaxError", "EvalError", "URIError"]);
+
+/**
+ * Erro que não é de negócio: bug de JavaScript, erro do Postgres (SQLSTATE: 5 caracteres com dígito)
+ * ou falha de rede/sistema (tem syscall). O sendError responde 400 para todo erro sem status,
+ * então o status sozinho não separa bug de mensagem de negócio. Erro com status 4xx explícito
+ * (ex.: JSON quebrado no express.json) é do cliente.
+ */
+export function isUnexpected(error) {
+  if (!error || typeof error !== "object") return false;
+  const explicit = Number(error.status ?? error.statusCode);
+  if (Number.isFinite(explicit) && explicit >= 400 && explicit < 500) return false;
+  if (PROGRAMMING_ERRORS.has(error.name)) return true;
+  if (typeof error.code === "string" && /^[0-9A-Z]{5}$/.test(error.code) && /\d/.test(error.code)) return true;
+  return Boolean(error.syscall);
+}
+
+/** Outras contas: valores entre aspas na mensagem (ex.: o que o cliente digitou) viram "…". */
+const maskQuoted = text => String(text).replace(/"[^"]*"/g, '"…"');
+
 function failureOf(info) {
   const { error, bodyError, status } = info;
   const message = error?.message || bodyError || `HTTP ${status}`;
@@ -70,7 +90,7 @@ function failureOf(info) {
   return {
     message,
     errorCode,
-    ...(status >= 500 && error?.stack ? { stack: String(error.stack) } : {})
+    ...((status >= 500 || isUnexpected(error)) && error?.stack ? { stack: String(error.stack) } : {})
   };
 }
 
@@ -99,7 +119,9 @@ export function eventForResponse(info, { tenantIds }) {
   if (path === CLIENT_ERROR_PATH) return null;
   const user = info.endUser ?? info.startUser ?? null;
 
-  if (method === "POST" && path === "/api/login" && status < 500) {
+  const unexpected = status >= 500 || isUnexpected(info.error);
+
+  if (method === "POST" && path === "/api/login" && !unexpected) {
     if (status < 400) return inOperation(info.endUser, tenantIds) ? authEvent(info, "auth.login", info.endUser, true) : null;
     if (status === 401 || status === 429) return authEvent(info, "auth.login", null, false);
     return null;
@@ -116,13 +138,14 @@ export function eventForResponse(info, { tenantIds }) {
     return { ...base(info, "action", true), ...actorOf(user), ...entityOf(info.params), ...inputOf(info) };
   }
 
-  if (status < 500) {
+  if (!unexpected) {
     if (!operation) return null;
     return { ...base(info, "warning", false), ...actorOf(user), ...entityOf(info.params), ...inputOf(info), ...failureOf(info) };
   }
 
   if (!operation) {
-    return { ...base(info, "error", false), actorType: "anonymous", ...failureOf(info) };
+    const failure = failureOf(info);
+    return { ...base(info, "error", false), actorType: "anonymous", ...failure, message: maskQuoted(failure.message) };
   }
   return { ...base(info, "error", false), ...actorOf(user), ...entityOf(info.params), ...inputOf(info), ...failureOf(info) };
 }

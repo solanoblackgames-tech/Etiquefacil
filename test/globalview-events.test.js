@@ -174,3 +174,34 @@ test("record comes from the first known route param", () => {
 test("client error route is ignored", () => {
   assert.equal(eventForResponse(info({ path: "/api/gv/client-error", endUser: admin, status: 500 }), opts), null);
 });
+
+// Revisão final #1: o Etiquefacil responde 400 para qualquer erro sem status; bugs reais não podem virar "aviso".
+test("review #1: an unexpected error is an error with stack whatever the status", () => {
+  const ev = eventForResponse(info({ endUser: admin, status: 400, error: new TypeError("Cannot read properties of undefined") }), opts);
+  assert.equal(ev.kind, "error");
+  assert.match(ev.stack, /Cannot read properties/);
+  assert.equal(ev.actorId, "u1");
+  const pg = Object.assign(new Error('relation "lots_x" does not exist'), { code: "42P01" });
+  assert.equal(eventForResponse(info({ endUser: oper, status: 400, error: pg }), opts).kind, "error");
+  const down = Object.assign(new Error("connect ECONNREFUSED 10.0.0.5:5432"), { code: "ECONNREFUSED", syscall: "connect" });
+  assert.equal(eventForResponse(info({ status: 400, error: down }), opts).kind, "error");
+});
+
+test("review #1: business errors and client errors with an explicit 4xx stay warnings", () => {
+  assert.equal(eventForResponse(info({ endUser: admin, status: 400, error: new Error("Informe o lote.") }), opts).kind, "warning");
+  const coded = Object.assign(new Error("Confirme a duplicidade."), { code: "duplicate_requires_confirmation" });
+  assert.equal(eventForResponse(info({ endUser: admin, status: 400, error: coded }), opts).kind, "warning");
+  const parse = Object.assign(new SyntaxError("Unexpected token } in JSON"), { status: 400, type: "entity.parse.failed" });
+  assert.equal(eventForResponse(info({ endUser: admin, status: 400, error: parse }), opts).kind, "warning");
+});
+
+test("review #1: other accounts' unexpected errors are sent anonymously with quoted values masked", () => {
+  const pg = Object.assign(new Error('invalid input syntax for type uuid: "lote-do-cliente-42"'), { code: "22P02" });
+  const ev = eventForResponse(info({ endUser: other, status: 400, error: pg, params: { lotId: "5" } }), opts);
+  assert.equal(ev.kind, "error");
+  assert.equal(ev.actorType, "anonymous");
+  assert.equal(ev.message, 'invalid input syntax for type uuid: "…"');
+  assert.equal(ev.errorCode, "22P02");
+  absent(ev, "actorId", "actorName", "input", "entityType", "entityId");
+  assert.equal(eventForResponse(info({ endUser: other, status: 400, error: new Error("Informe o lote.") }), opts), null);
+});
