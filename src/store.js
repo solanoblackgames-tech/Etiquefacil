@@ -4330,9 +4330,21 @@ export async function getLotBlingData(userId, lotId, kind) {
   return { lot, products: getBlingProducts(db, lot, kind) };
 }
 
-function transferItemsWithTriageCodeQuery(whereClause) {
+/**
+ * Colunas de transfer_items sem o conteúdo da foto (que pode ter centenas de KB em base64).
+ * Usada na lista de agrupamentos: a lista inteira de uma conta passou de 500 MB em fotos e
+ * derrubava o servidor (30/11). A lista só precisa saber se há foto; o detalhe traz a foto.
+ */
+const TRANSFER_ITEM_COLUMNS_WITHOUT_PHOTO = `
+  ti.id, ti.transfer_lot_id, ti.triage_item_id, ti.source_lot_id, ti.product_id,
+  ti.codigo_ml, ti.sku, ti.descricao, ti.ean, ti.diagnosis_condition,
+  ''::text as diagnosis_photo, (ti.diagnosis_photo <> '') as has_diagnosis_photo,
+  ti.triage_destination, ti.quantidade, ti.quantidade_conferida, ti.wms_location,
+  ti.force_reason, ti.force_code, ti.force_at, ti.created_at`;
+
+function transferItemsWithTriageCodeQuery(whereClause, { photos = true } = {}) {
   return `
-    select ti.*,
+    select ${photos ? "ti.*" : TRANSFER_ITEM_COLUMNS_WITHOUT_PHOTO},
       coalesce(nullif(ti.triage_code, ''), tri.code, '') as triage_code,
       coalesce(tri.descricao, '') as triage_descricao,
       coalesce(tri.security_seal_code, '') as security_seal_code
@@ -4349,7 +4361,7 @@ export async function listTransferLots(userId) {
     const lots = await query("select * from transfer_lots where user_id = $1 order by created_at desc", [userId]);
     const lotIds = lots.rows.map((row) => row.id);
     const items = lotIds.length
-      ? await query(`${transferItemsWithTriageCodeQuery("ti.transfer_lot_id = any($1::text[])")} order by ti.created_at asc`, [lotIds])
+      ? await query(`${transferItemsWithTriageCodeQuery("ti.transfer_lot_id = any($1::text[])", { photos: false })} order by ti.created_at asc`, [lotIds])
       : { rows: [] };
     const reports = lotIds.length
       ? await query("select * from transfer_divergence_reports where transfer_lot_id = any($1::text[]) order by created_at desc", [lotIds])
@@ -4360,9 +4372,14 @@ export async function listTransferLots(userId) {
   const db = await readDb();
   return summarizeTransferLots(
     (db.transferLots || []).filter((lot) => lot.userId === userId).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-    db.transferItems || [],
+    (db.transferItems || []).map(transferItemWithoutPhoto),
     db.transferDivergenceReports || []
   );
+}
+
+/** Para a lista: tira o conteúdo da foto e diz só se ela existe. */
+function transferItemWithoutPhoto(item) {
+  return { ...item, diagnosisPhoto: "", hasDiagnosisPhoto: Boolean(item.diagnosisPhoto || item.hasDiagnosisPhoto) };
 }
 
 export async function getTransferLotDetail(userId, transferLotId) {
@@ -13078,6 +13095,7 @@ function transferItemFromRow(row) {
     ean: row.ean || "",
     diagnosisCondition: row.diagnosis_condition || "",
     diagnosisPhoto: row.diagnosis_photo || "",
+    hasDiagnosisPhoto: row.has_diagnosis_photo === undefined ? Boolean(row.diagnosis_photo) : Boolean(row.has_diagnosis_photo),
     triageDestination: row.triage_destination || "",
     quantidade: Number(row.quantidade || 0),
     quantidadeConferida: Number(row.quantidade_conferida || 0),

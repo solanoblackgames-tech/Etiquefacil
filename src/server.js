@@ -1585,8 +1585,13 @@ app.get("/vendor/pdfjs/:file", (req, res) => {
 });
 
 app.get("/api/transfer-lots", requireAuth, requireTransferAccess, async (req, res) => {
-  await recordOperatorActivity(req.session.user, "view_transfer_lots");
-  res.json({ lots: await listTransferLots(workspaceUserId(req)) });
+  // Sem try/catch, uma falha aqui (ex.: resposta grande demais) derrubava o processo inteiro.
+  try {
+    await recordOperatorActivity(req.session.user, "view_transfer_lots");
+    res.json({ lots: await listTransferLots(workspaceUserId(req)) });
+  } catch (error) {
+    sendError(res, error);
+  }
 });
 
 app.post("/api/transfer-lots", requireAuth, requireTransferAccess, async (req, res) => {
