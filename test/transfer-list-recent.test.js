@@ -26,7 +26,8 @@ const lots = [
 ];
 const items = [
   { id: "i1", transferLotId: "old-synced", sku: "SKU-ANTIGO-77", codigoMl: "ML77", ean: "789000077", descricao: "TV 50 polegadas", quantidade: 1 },
-  { id: "i2", transferLotId: "recent", sku: "SKU-NOVO-1", codigoMl: "ML1", descricao: "Monitor", quantidade: 2 }
+  { id: "i2", transferLotId: "recent", sku: "SKU-NOVO-1", codigoMl: "ML1", descricao: "Monitor", quantidade: 2 },
+  { id: "i3", transferLotId: "old-waiting", sku: "SKU-TV-9", codigoMl: "MLTV9", descricao: "Televisão Samsung", quantidade: 1 }
 ];
 
 function checkDefaultAndSearch(store, owner) {
@@ -43,6 +44,10 @@ function checkDefaultAndSearch(store, owner) {
 
     const byName = await store.listTransferLots(owner, { query: "rma 30-08" });
     assert.deepEqual(byName.map((lot) => lot.id), ["old-waiting"]);
+
+    // A tela ignora acentos na busca; o servidor também precisa ignorar.
+    const byAccent = await store.listTransferLots(owner, { query: "televisao" });
+    assert.deepEqual(byAccent.map((lot) => lot.id), ["old-waiting"]);
 
     const capped = await store.listTransferLots(owner, { query: "agrupamento", limit: 2 });
     assert.equal(capped.length, 2);

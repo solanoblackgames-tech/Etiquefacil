@@ -8895,7 +8895,12 @@ function expeditionStatusClass(status) {
 async function loadTransferLots(selectId = state.selectedTransferLotId) {
   try {
     const response = await api("/api/transfer-lots");
-    state.transferLots = response.lots || [];
+    const lots = response.lots || [];
+    // A lista traz só os recentes; um agrupamento antigo aberto pela busca continua nela.
+    const selectedOld = selectId && !lots.some((lot) => lot.id === selectId)
+      ? (state.transferLots || []).find((lot) => lot.id === selectId)
+      : null;
+    state.transferLots = selectedOld ? [selectedOld, ...lots] : lots;
     renderTransferLots();
     renderTransferProductSearchResults();
     if (selectId && state.transferLots.some((lot) => lot.id === selectId)) {

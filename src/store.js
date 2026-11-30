@@ -4359,6 +4359,10 @@ const TRANSFER_LOT_ACTIVE_STATUSES = ["open", "checking", "ready_sync", "diverge
 const TRANSFER_LOT_SEARCH_LIMIT = 100;
 
 const likePattern = (text) => `%${String(text).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+// Busca sem acento, como a tela faz (normalizeSearchText): "televisao" acha "Televisão".
+const ACCENTED = "áàâãäéèêëíìîïóòôõöúùûüçñ";
+const UNACCENTED = "aaaaaeeeeiiiiooooouuuucn";
+const foldSql = (column) => `translate(lower(${column}), '${ACCENTED}', '${UNACCENTED}')`;
 
 /**
  * Agrupamentos de uma conta, sem o conteúdo das fotos.
@@ -4377,13 +4381,14 @@ export async function listTransferLots(userId, { recentDays = null, query: searc
       lots = await query(
         `select tl.* from transfer_lots tl
          where tl.user_id = $1
-           and (tl.name ilike $2 or tl.descricao ilike $2 or exists (
+           and (${foldSql("tl.name")} like $2 or ${foldSql("tl.descricao")} like $2 or exists (
              select 1 from transfer_items ti
              where ti.transfer_lot_id = tl.id
-               and (ti.sku ilike $2 or ti.codigo_ml ilike $2 or ti.ean ilike $2 or ti.descricao ilike $2)))
+               and (${foldSql("ti.sku")} like $2 or ${foldSql("ti.codigo_ml")} like $2
+                 or ${foldSql("ti.ean")} like $2 or ${foldSql("ti.descricao")} like $2)))
          order by tl.created_at desc
          limit $3`,
-        [userId, likePattern(searchText), Math.max(1, Number(limit) || TRANSFER_LOT_SEARCH_LIMIT)]
+        [userId, likePattern(normalizeSearchText(searchText)), Math.max(1, Number(limit) || TRANSFER_LOT_SEARCH_LIMIT)]
       );
     } else if (days > 0) {
       lots = await query(
@@ -4409,8 +4414,8 @@ export async function listTransferLots(userId, { recentDays = null, query: searc
   const allItems = db.transferItems || [];
   let userLots = (db.transferLots || []).filter((lot) => lot.userId === userId).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   if (searchText) {
-    const needle = searchText.toLowerCase();
-    const has = (value) => String(value || "").toLowerCase().includes(needle);
+    const needle = normalizeSearchText(searchText);
+    const has = (value) => normalizeSearchText(value).includes(needle);
     userLots = userLots
       .filter((lot) => has(lot.name) || has(lot.descricao) || allItems.some((item) =>
         item.transferLotId === lot.id && (has(item.sku) || has(item.codigoMl) || has(item.ean) || has(item.descricao))))
