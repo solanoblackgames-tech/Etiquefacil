@@ -2850,6 +2850,11 @@ h3 {
   text-transform: uppercase;
 }
 
+/* Nao liga: rota "Assistencia | Venda direta" e mais longa que o destino; fonte menor para caber nos 54mm. */
+.triage-label-simple-destination.is-route {
+  font-size: 7px;
+}
+
 .triage-label-simple-footer {
   font-size: 7px;
   font-weight: 700;
@@ -2955,6 +2960,12 @@ h3 {
 /* Diagnostico ocupa as duas colunas de texto para nao quebrar linha ao lado da TV. */
 .triage-label-complete-meta .triage-label-complete-meta-wide {
   grid-column: 1 / span 2;
+}
+
+/* Nao liga: rota "Assistencia | Venda direta" numa linha so, para caber ao lado da TV. */
+.triage-label-complete-meta .triage-label-complete-meta-wide.is-route strong {
+  font-size: 9px;
+  white-space: nowrap;
 }
 
 /* TVzinha para marcar a avaria a caneta: coluna propria, altura das 3 linhas de campos. */
