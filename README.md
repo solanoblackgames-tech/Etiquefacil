@@ -49,7 +49,7 @@ O Etiquefacil envia eventos ao globalview, o painel de erros e auditoria da oper
 - O envio nunca trava nem derruba o app: se o globalview estiver fora do ar, os eventos são descartados com um aviso no console.
 
 ```bash
-GLOBALVIEW_URL=https://globalview.152-70-212-246.sslip.io
+GLOBALVIEW_URL=https://endereco-do-globalview
 GLOBALVIEW_INGEST_KEY=chave-do-etiquefacil-no-globalview
 # opcional; padrão: a conta da operação
 GLOBALVIEW_TENANT_IDS=6965ee24-6106-4d8e-a3a4-2273d51b2cd1
