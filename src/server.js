@@ -51,6 +51,8 @@ import { BLING_STOCK_TRANSFER_HEADERS, buildBlingCsv, buildBlingStockEntryCsv, b
 import { getBlingTokenRateLimiter } from "./bling-rate-limit.js";
 import { isBlingAuthorizationFailure, withBlingAuthorizationFailure } from "./bling-connection-status.js";
 import { buildRuntimeConfig } from "./config.js";
+import { createSender, initGlobalview } from "./globalview.js";
+import { clientErrorRoute, noteApiError, observeApi, processHandlers, rememberSessionUser } from "./globalview-express.js";
 import { DEFAULT_NCM_BY_CATEGORY } from "./ncm-categories.js";
 import { buildSecuritySealsPdf, fullPageSealQuantity, normalizeSecuritySealOptions } from "./security-seals.js";
 import { buildWmsLocationLabelsPdf, buildWmsPositionCodes, normalizeExpeditionDocument, normalizeWmsDeposit } from "./wms-labels.js";
@@ -220,6 +222,16 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
 const config = buildRuntimeConfig();
+// globalview: sem GLOBALVIEW_URL e GLOBALVIEW_INGEST_KEY nada é enviado.
+initGlobalview(
+  createSender({
+    url: config.globalviewUrl,
+    key: config.globalviewKey,
+    appVersion: process.env.SOURCE_COMMIT || process.env.npm_package_version || undefined,
+    environment: config.nodeEnv
+  })
+);
+processHandlers();
 const PostgresSessionStore = pgSession(session);
 const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL || "").trim().toLowerCase();
 const ADMIN_PASSWORD_HASH = String(process.env.ADMIN_PASSWORD_HASH || "").trim();
@@ -243,6 +255,9 @@ const ADMIN_USER = {
 };
 
 app.set("trust proxy", config.trustProxy);
+// globalview: observa as respostas da /api desde o início, para ver também falhas do JSON e da sessão
+// (ex.: banco fora do ar). Fica antes do embrulho de res.json mais abaixo.
+app.use("/api", observeApi({ tenantIds: config.globalviewTenantIds }));
 app.use(express.json({ limit: "8mb" }));
 app.use(express.urlencoded({ extended: true, limit: "8mb" }));
 app.use(
@@ -264,6 +279,9 @@ app.use(
     }
   })
 );
+// globalview: guarda quem estava logado no início (o logout apaga a sessão) e recebe erros do navegador.
+app.use("/api", rememberSessionUser());
+clientErrorRoute(app, { tenantIds: config.globalviewTenantIds });
 app.use((req, res, next) => {
   const originalJson = res.json.bind(res);
   res.json = (body) => originalJson(sanitizeOperatorCostPayload(req, body));
@@ -3849,6 +3867,7 @@ function hashInviteToken(token) {
 }
 
 function sendError(res, error) {
+  noteApiError(error, res);
   const { status, message } = publicErrorDetails(error);
   if (status >= 500 || isDatabaseOperationalError(error)) {
     console.error("Erro interno da API:", error);

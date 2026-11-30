@@ -24,6 +24,22 @@ test("buildRuntimeConfig requires Postgres and a strong session secret in produc
   );
 });
 
+test("buildRuntimeConfig reads globalview settings", () => {
+  const defaults = buildRuntimeConfig({});
+  assert.equal(defaults.globalviewUrl, "");
+  assert.equal(defaults.globalviewKey, "");
+  assert.deepEqual(defaults.globalviewTenantIds, ["6965ee24-6106-4d8e-a3a4-2273d51b2cd1"]);
+
+  const custom = buildRuntimeConfig({
+    GLOBALVIEW_URL: "https://gv",
+    GLOBALVIEW_INGEST_KEY: "k",
+    GLOBALVIEW_TENANT_IDS: " a, b ,,"
+  });
+  assert.equal(custom.globalviewUrl, "https://gv");
+  assert.equal(custom.globalviewKey, "k");
+  assert.deepEqual(custom.globalviewTenantIds, ["a", "b"]);
+});
+
 test("buildRuntimeConfig keeps local development defaults", () => {
   const config = buildRuntimeConfig({});
 

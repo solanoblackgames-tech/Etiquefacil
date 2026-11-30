@@ -38,6 +38,25 @@ PGSSL=false
 
 Se trocar para um provedor com SSL gerenciado, remova `PGSSL=false`.
 
+## globalview (erros e auditoria)
+
+O Etiquefacil envia eventos ao globalview, o painel de erros e auditoria da operação:
+
+- **Conta da operação** (padrão: "Lucas Solano") e back office: ações dos administradores (owner e account_admin) com o registro afetado, avisos e erros de todos, login, logout e falhas de login.
+- **Outras contas:** só erros 500 e quedas do processo, sem nome, sem os dados enviados e sem o registro.
+- **Navegador:** erros de JavaScript passam por `POST /api/gv/client-error` (no máximo 30 por minuto por IP); a chave nunca vai para o navegador.
+- Antes do envio são removidos senha, token, e-mail, CPF, CNPJ, documento e telefone; corpos acima de 64 KB não são enviados.
+- O envio nunca trava nem derruba o app: se o globalview estiver fora do ar, os eventos são descartados com um aviso no console.
+
+```bash
+GLOBALVIEW_URL=https://endereco-do-globalview
+GLOBALVIEW_INGEST_KEY=chave-do-etiquefacil-no-globalview
+# opcional; padrão: a conta da operação
+GLOBALVIEW_TENANT_IDS=6965ee24-6106-4d8e-a3a4-2273d51b2cd1
+```
+
+Sem `GLOBALVIEW_URL` e `GLOBALVIEW_INGEST_KEY`, nada muda. Para testar a ligação: `node scripts/globalview-smoke.js` (com as duas variáveis definidas).
+
 ## Integracao Bling API
 
 Cadastre o aplicativo no Bling e configure o Link de redirecionamento como:
