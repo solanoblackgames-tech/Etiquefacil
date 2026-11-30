@@ -13540,11 +13540,23 @@ function triageLabelCompleteMeta(item = {}) {
     ["Destino", item.destination ? destinationLabel(item.destination) : ""],
     ["Diagnostico", item.diagnosisCondition ? triageDiagnosisConditionLabel(item.diagnosisCondition) : ""]
   ].filter(([, value]) => value && value !== "-").map(([label, value]) => `
-    <div>
+    <div${label === "Diagnostico" ? ' class="triage-label-complete-meta-wide"' : ""}>
       <span>${escapeHtml(label)}</span>
       <strong>${escapeHtml(String(value))}</strong>
     </div>
   `).join("");
+}
+
+// TVzinha vazada ao lado do horario/destino: o operador marca a caneta onde esta a avaria da tela.
+// Medidas em mm (viewBox = tamanho impresso); traco preto grosso o bastante para a impressora termica.
+function triageLabelCompleteTvOutline() {
+  return `
+    <svg class="triage-label-complete-tv" viewBox="0 0 28 19" role="img" aria-label="Contorno de TV para marcar a avaria" fill="none" stroke="#111" stroke-linejoin="round" stroke-linecap="round">
+      <rect class="triage-label-complete-tv-frame" x="0.3" y="0.3" width="27.4" height="15.6" rx="1" stroke-width="0.45" />
+      <rect class="triage-label-complete-tv-screen" x="1.4" y="1.4" width="25.2" height="13.4" stroke-width="0.3" />
+      <path class="triage-label-complete-tv-stand" d="M12.5 15.9 L11.5 18.3 M15.5 15.9 L16.5 18.3 M8.5 18.4 H19.5" stroke-width="0.45" />
+    </svg>
+  `;
 }
 
 function triageLabelCompleteBarcodes(item = {}) {
@@ -13583,6 +13595,7 @@ function triageLabelCompleteMarkup(item = {}) {
       <p class="triage-label-complete-desc">${escapeHtml(item.descricao || "Produto sem descricao")}</p>
       <div class="triage-label-complete-meta">
         ${triageLabelCompleteMeta(item)}
+        ${triageLabelCompleteTvOutline()}
       </div>
       <div class="triage-label-complete-codes">
         ${triageLabelCompleteBarcodes(item)}

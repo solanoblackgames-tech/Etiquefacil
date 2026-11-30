@@ -2941,7 +2941,7 @@ h3 {
   border-top: 0.3mm solid #111;
   display: grid;
   gap: 1.4mm 2.4mm;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr)) 28mm;
   min-width: 0;
   padding: 2mm 0;
 }
@@ -2950,6 +2950,21 @@ h3 {
   display: grid;
   gap: 0.4mm;
   min-width: 0;
+}
+
+/* Diagnostico ocupa as duas colunas de texto para nao quebrar linha ao lado da TV. */
+.triage-label-complete-meta .triage-label-complete-meta-wide {
+  grid-column: 1 / span 2;
+}
+
+/* TVzinha para marcar a avaria a caneta: coluna propria, altura das 3 linhas de campos. */
+.triage-label-complete-tv {
+  align-self: center;
+  grid-column: 3;
+  grid-row: 1 / span 3;
+  height: 19mm;
+  justify-self: end;
+  width: 28mm;
 }
 
 .triage-label-complete-meta span,
