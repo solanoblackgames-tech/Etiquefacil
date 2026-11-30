@@ -8895,7 +8895,12 @@ function expeditionStatusClass(status) {
 async function loadTransferLots(selectId = state.selectedTransferLotId) {
   try {
     const response = await api("/api/transfer-lots");
-    state.transferLots = response.lots || [];
+    const lots = response.lots || [];
+    // A lista traz só os recentes; um agrupamento antigo aberto pela busca continua nela.
+    const selectedOld = selectId && !lots.some((lot) => lot.id === selectId)
+      ? (state.transferLots || []).find((lot) => lot.id === selectId)
+      : null;
+    state.transferLots = selectedOld ? [selectedOld, ...lots] : lots;
     renderTransferLots();
     renderTransferProductSearchResults();
     if (selectId && state.transferLots.some((lot) => lot.id === selectId)) {
@@ -9032,8 +9037,40 @@ function renderTransferLots() {
   `).join("");
 }
 
+let transferSearchTimer = null;
+let transferSearchSeq = 0;
+
+// A lista da tela traz só os agrupamentos recentes e em andamento; a busca vai ao servidor
+// e procura em todas as datas (nome, descrição, SKU, código, EAN).
 function handleTransferProductSearchInput(event) {
   state.transferSearchQuery = String(event.currentTarget.value || "");
+  clearTimeout(transferSearchTimer);
+  const query = state.transferSearchQuery.trim();
+  if (query.length < 2) {
+    transferSearchSeq++;
+    state.transferSearchLots = null;
+    state.transferSearchLoading = false;
+    renderTransferLots();
+    renderTransferProductSearchResults();
+    return;
+  }
+  state.transferSearchLoading = true;
+  renderTransferProductSearchResults();
+  transferSearchTimer = setTimeout(() => searchTransferLots(query), 300);
+}
+
+async function searchTransferLots(query) {
+  const seq = ++transferSearchSeq;
+  try {
+    const response = await api(`/api/transfer-lots?q=${encodeURIComponent(query)}`);
+    if (seq !== transferSearchSeq) return;
+    state.transferSearchLots = response.lots || [];
+  } catch (error) {
+    if (seq !== transferSearchSeq) return;
+    state.transferSearchLots = [];
+    $("#transferMessage").textContent = error.message;
+  }
+  state.transferSearchLoading = false;
   renderTransferLots();
   renderTransferProductSearchResults();
 }
@@ -9049,7 +9086,11 @@ function renderTransferProductSearchResults() {
   if (!wrapper) return;
   const query = String(state.transferSearchQuery || "").trim();
   if (!query) {
-    wrapper.innerHTML = '<p class="muted">Digite um produto para ver em quais agrupamentos ele aparece.</p>';
+    wrapper.innerHTML = '<p class="muted">Digite um produto ou o nome do agrupamento. A lista mostra os ultimos 30 dias e os em andamento; a busca procura em todas as datas.</p>';
+    return;
+  }
+  if (state.transferSearchLoading) {
+    wrapper.innerHTML = '<p class="muted">Buscando...</p>';
     return;
   }
   const matches = transferProductSearchMatches();
@@ -9066,10 +9107,13 @@ function renderTransferProductSearchResults() {
 function transferProductSearchMatches() {
   const normalized = normalizeSearchText(state.transferSearchQuery);
   if (!normalized) return [];
-  return (state.transferLots || [])
+  // Resultado do servidor quando houver; senão, a lista carregada (recentes e em andamento).
+  const source = state.transferSearchLots || state.transferLots || [];
+  return source
     .map((lot) => {
       const items = (lot.items || []).filter((item) => transferSearchItemMatches(item, normalized));
-      return items.length ? { lot, items } : null;
+      const lotMatches = [lot.name, lot.descricao].some((value) => normalizeSearchText(value).includes(normalized));
+      return items.length || lotMatches ? { lot, items } : null;
     })
     .filter(Boolean);
 }
@@ -9141,6 +9185,10 @@ async function handleTransferLotsClick(event) {
 async function selectTransferLot(transferLotId) {
   state.selectedTransferLotId = transferLotId;
   const response = await api(`/api/transfer-lots/${encodeURIComponent(transferLotId)}`);
+  // Agrupamento antigo aberto pela busca: entra na lista para liberar, etiqueta QR etc. acharem os dados.
+  if (response.lot && !state.transferLots.some((lot) => lot.id === response.lot.id)) {
+    state.transferLots = [response.lot, ...state.transferLots];
+  }
   renderTransferLots();
   renderTransferDetail(response.lot);
 }
