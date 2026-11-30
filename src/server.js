@@ -1024,6 +1024,21 @@ app.get("/api/triage/wms-labels.pdf", requireAuth, requireOwner, requireTriageAc
   }
 });
 
+// Nomes dos laudos da conta (codigo -> nome configurado). Quem nao tem triagem (loja, recebimento de
+// transferencia) tambem ve a coluna Diagnostico e precisa do nome configurado, nao do codigo antigo.
+async function triageDiagnosisLabels(userId) {
+  try {
+    const settings = await getUserTriageTransferSettings(userId);
+    return (settings.diagnosisOptions || []).map(({ code, label }) => ({ code, label }));
+  } catch {
+    return [];
+  }
+}
+
+app.get("/api/triage/diagnosis-labels", requireAuth, async (req, res) => {
+  res.json({ labels: await triageDiagnosisLabels(workspaceUserId(req)) });
+});
+
 app.get("/api/triage/settings", requireAuth, requireTriageAccess, async (req, res) => {
   try {
     res.json({ settings: await getUserTriageTransferSettings(workspaceUserId(req)) });
@@ -1627,7 +1642,7 @@ app.get("/api/transfer-lots/:transferLotId", requireAuth, requireTransferViewOrA
 app.get("/api/public/transfer-lots/:transferLotId", requirePublicTransferReceiveAllowed, async (req, res) => {
   const lot = await getPublicTransferLotDetail(req.params.transferLotId);
   if (!lot) return res.status(404).json({ error: "Estrutura de transferencia nao encontrada." });
-  res.json({ lot });
+  res.json({ lot, diagnosisLabels: lot.userId ? await triageDiagnosisLabels(lot.userId) : [] });
 });
 
 app.post("/api/transfer-lots/:transferLotId/scan", requireAuth, requireTransferAccess, async (req, res) => {
