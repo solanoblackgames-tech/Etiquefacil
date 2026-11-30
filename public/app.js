@@ -13552,7 +13552,15 @@ function triageLabelCodigoMl(item = {}) {
   return item.asin || item.productCode || "";
 }
 
+// Nao liga: a etiqueta orienta o fluxo -- vai para a assistencia; se nao tiver conserto, vai para venda direta.
+const TRIAGE_LABEL_NAO_LIGA_ROUTE = "Nao liga → Assistência | Não → Venda direta";
+
+function triageLabelIsNaoLiga(item = {}) {
+  return String(item.diagnosisCondition || "").trim().toUpperCase() === "NAO_LIGA";
+}
+
 function triageLabelSimpleDestination(item = {}) {
+  if (triageLabelIsNaoLiga(item)) return TRIAGE_LABEL_NAO_LIGA_ROUTE;
   return item.destination ? destinationLabel(item.destination) : "Nao definido";
 }
 
@@ -13573,7 +13581,7 @@ function triageLabelSimpleMarkup(item = {}) {
       ${sku ? code39Svg(sku) : '<div class="triage-label-empty-barcode"></div>'}
       <strong>${escapeHtml(sku || "-")}</strong>
       <span class="triage-label-simple-code">${escapeHtml(item.code || "-")}</span>
-      <span class="triage-label-simple-destination">Destino: ${escapeHtml(destination)}</span>
+      <span class="triage-label-simple-destination${triageLabelIsNaoLiga(item) ? " is-route" : ""}">${triageLabelIsNaoLiga(item) ? "" : "Destino: "}${escapeHtml(destination)}</span>
       <span class="triage-label-simple-footer">${escapeHtml(footer)}</span>
     </div>
   `;
@@ -13604,10 +13612,11 @@ function triageLabelCompleteMeta(item = {}) {
     ["Data", date],
     ["Horario", time],
     ["Cod. operador", operator],
-    ["Destino", item.destination ? destinationLabel(item.destination) : ""],
-    ["Diagnostico", item.diagnosisCondition ? triageDiagnosisConditionLabel(item.diagnosisCondition) : ""]
+    // Nao liga: a rota ja diz o diagnostico e os destinos, na linha larga do diagnostico (sem linha a mais, para nao empurrar os codigos de barras).
+    ["Destino", triageLabelIsNaoLiga(item) ? "" : (item.destination ? destinationLabel(item.destination) : "")],
+    ["Diagnostico", triageLabelIsNaoLiga(item) ? TRIAGE_LABEL_NAO_LIGA_ROUTE : (item.diagnosisCondition ? triageDiagnosisConditionLabel(item.diagnosisCondition) : "")]
   ].filter(([, value]) => value && value !== "-").map(([label, value]) => `
-    <div${label === "Diagnostico" ? ' class="triage-label-complete-meta-wide"' : ""}>
+    <div${label === "Diagnostico" ? ` class="triage-label-complete-meta-wide${triageLabelIsNaoLiga(item) ? " is-route" : ""}"` : ""}>
       <span>${escapeHtml(label)}</span>
       <strong>${escapeHtml(String(value))}</strong>
     </div>
