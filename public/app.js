@@ -2145,7 +2145,7 @@ async function downloadDiverseRzBling(lotId, codigoRz) {
       return;
     }
 
-    const response = await fetch(`/api/lots/${encodeURIComponent(lotId)}/rz/${encodeURIComponent(codigoRz)}/bling/save`, { method: "POST" });
+    const response = await sessionFetch(`/api/lots/${encodeURIComponent(lotId)}/rz/${encodeURIComponent(codigoRz)}/bling/save`, { method: "POST" });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
       throw new Error(payload.error || "Nao foi possivel gerar o arquivo Bling do Pallet.");
@@ -9204,6 +9204,8 @@ async function handleTransferLotsClick(event) {
 async function selectTransferLot(transferLotId) {
   state.selectedTransferLotId = transferLotId;
   const response = await api(`/api/transfer-lots/${encodeURIComponent(transferLotId)}`);
+  // Outro agrupamento foi escolhido enquanto este carregava: nao troca a tela por um que ja nao e o selecionado.
+  if (state.selectedTransferLotId !== transferLotId) return;
   // Agrupamento antigo aberto pela busca: entra na lista para liberar, etiqueta QR etc. acharem os dados.
   if (response.lot && !state.transferLots.some((lot) => lot.id === response.lot.id)) {
     state.transferLots = [response.lot, ...state.transferLots];
@@ -9234,7 +9236,7 @@ function renderTransferDetail(lot, { lastCode = "" } = {}) {
           <span class="badge ${transferStatusClass(lot.status)}">${transferStatusLabel(lot.status, lot)}</span>
         </div>
       </div>
-      <form id="transferScanForm" class="search-bar">
+      <form id="transferScanForm" class="search-bar" data-transfer-lot-id="${escapeHtml(lot.id)}">
         <input id="transferScanInput" name="code" placeholder="${auction ? "Bipe a etiqueta de triagem ou SKU" : "CD: bipe Codigo ML ou SKU para montar a estrutura"}" autocomplete="off" ${synced || cdLocked ? "disabled" : ""} required />
         <button type="submit" ${synced || cdLocked ? "disabled" : ""}>Adicionar</button>
       </form>
@@ -9409,7 +9411,9 @@ function transferStatusClass(status) {
 async function handleTransferDetailSubmit(event) {
   if (event.target.id !== "transferScanForm") return;
   event.preventDefault();
-  if (!state.selectedTransferLotId) return;
+  // Bipa no agrupamento que esta na tela, nao no ultimo clicado (que ainda pode estar carregando).
+  const transferLotId = event.target.dataset.transferLotId || state.selectedTransferLotId;
+  if (!transferLotId) return;
   const input = event.target.querySelector("input[name='code']");
   const button = event.target.querySelector("button");
   const code = normalizeCode(input.value);
@@ -9417,7 +9421,7 @@ async function handleTransferDetailSubmit(event) {
   if (!code) return;
   button.disabled = true;
   try {
-    const response = await api(`/api/transfer-lots/${encodeURIComponent(state.selectedTransferLotId)}/scan`, {
+    const response = await api(`/api/transfer-lots/${encodeURIComponent(transferLotId)}/scan`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ code })
@@ -9567,7 +9571,7 @@ async function syncTransferLot(transferLotId, button) {
   if (!confirm("Sincronizar esta estrutura de transferencia com o Bling agora?")) return;
   button.disabled = true;
   try {
-    const response = await fetch(`/api/transfer-lots/${encodeURIComponent(transferLotId)}/bling/sync`, { method: "POST" });
+    const response = await sessionFetch(`/api/transfer-lots/${encodeURIComponent(transferLotId)}/bling/sync`, { method: "POST" });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || "Nao foi possivel sincronizar a estrutura com o Bling.");
     await loadTransferLots(transferLotId);
@@ -10126,7 +10130,7 @@ async function downloadBling(lotId, kind, messageSelector = "#downloadMessage") 
       return;
     }
 
-    const response = await fetch(`/api/lots/${lotId}/bling/${kind}/save`, { method: "POST" });
+    const response = await sessionFetch(`/api/lots/${lotId}/bling/${kind}/save`, { method: "POST" });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
       throw new Error(payload.error || "Não foi possível gerar o arquivo Bling.");
@@ -10146,7 +10150,7 @@ async function syncBlingProducts(lotId, kind, button, messageSelector = "#downlo
   message.textContent = "";
   button.disabled = true;
   try {
-    const response = await fetch(`/api/lots/${encodeURIComponent(lotId)}/bling/${encodeURIComponent(kind)}/sync-products`, { method: "POST" });
+    const response = await sessionFetch(`/api/lots/${encodeURIComponent(lotId)}/bling/${encodeURIComponent(kind)}/sync-products`, { method: "POST" });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || "Nao foi possivel criar os produtos no Bling.");
     let targetMessage = message;
@@ -10185,7 +10189,7 @@ async function importLotPrices(event, lotId, messageSelector = "#downloadMessage
   try {
     const body = new FormData();
     body.append("file", file);
-    const response = await fetch(`/api/lots/${encodeURIComponent(lotId)}/prices/import`, {
+    const response = await sessionFetch(`/api/lots/${encodeURIComponent(lotId)}/prices/import`, {
       method: "POST",
       body
     });
@@ -10226,7 +10230,7 @@ async function importLotRzs(event, lotId, messageSelector = "#downloadMessage") 
   try {
     const body = new FormData();
     body.append("file", file);
-    const response = await fetch(`/api/lots/${encodeURIComponent(lotId)}/rzs/import`, {
+    const response = await sessionFetch(`/api/lots/${encodeURIComponent(lotId)}/rzs/import`, {
       method: "POST",
       body
     });
@@ -14483,8 +14487,35 @@ function triageDiagnosedByLabel(item) {
   return user?.name || user?.email || "Nao registrado";
 }
 
+// O cookie de login vale para todas as abas do navegador. Cada chamada diz qual usuario esta
+// tela esta mostrando; se alguem entrou com outro usuario em outra aba, o servidor recusa (409)
+// e a tela recarrega, em vez de bipar no nome e no agrupamento de outra pessoa.
+function withSessionUser(options = {}) {
+  if (!state.user?.id) return options;
+  const headers = new Headers(options.headers || {});
+  headers.set("X-Expected-User", state.user.id);
+  return { ...options, headers };
+}
+
+let sessionUserChangedNotified = false;
+function handleSessionUserChanged(message) {
+  if (sessionUserChangedNotified) return;
+  sessionUserChangedNotified = true;
+  alert(message || "Esta tela estava aberta com outro usuario. A pagina vai recarregar.");
+  location.reload();
+}
+
+async function sessionFetch(url, options = {}) {
+  const response = await fetch(url, withSessionUser(options));
+  if (response.status === 409) {
+    const payload = await response.clone().json().catch(() => ({}));
+    if (payload.code === "SESSION_USER_CHANGED") handleSessionUserChanged(payload.error);
+  }
+  return response;
+}
+
 async function api(url, options = {}) {
-  const response = await fetch(url, options);
+  const response = await fetch(url, withSessionUser(options));
   const text = await response.text();
   let payload = {};
   if (text) {
@@ -14498,6 +14529,7 @@ async function api(url, options = {}) {
     }
   }
   if (!response.ok) {
+    if (response.status === 409 && payload.code === "SESSION_USER_CHANGED") handleSessionUserChanged(payload.error);
     const error = new Error(payload.error || "Erro inesperado.");
     error.code = payload.code;
     error.status = response.status;

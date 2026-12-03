@@ -54,6 +54,7 @@ import { buildRuntimeConfig } from "./config.js";
 import { createSender, initGlobalview } from "./globalview.js";
 import { clientErrorRoute, noteApiError, observeApi, processHandlers, rememberSessionUser } from "./globalview-express.js";
 import { DEFAULT_NCM_BY_CATEGORY } from "./ncm-categories.js";
+import { sessionUserGuard } from "./session-user-guard.js";
 import { buildSecuritySealsPdf, fullPageSealQuantity, normalizeSecuritySealOptions } from "./security-seals.js";
 import { buildWmsLocationLabelsPdf, buildWmsPositionCodes, normalizeExpeditionDocument, normalizeWmsDeposit } from "./wms-labels.js";
 import { buildPickingReportPage, buildShippingLabelPrintPage, buildShippingLabelWithDanfeKey } from "./shipping-labels.js";
@@ -281,6 +282,8 @@ app.use(
 );
 // globalview: guarda quem estava logado no início (o logout apaga a sessão) e recebe erros do navegador.
 app.use("/api", rememberSessionUser());
+// Aba aberta com um usuario e login trocado em outra aba: recusa antes de gravar no nome errado.
+app.use("/api", sessionUserGuard());
 clientErrorRoute(app, { tenantIds: config.globalviewTenantIds });
 app.use((req, res, next) => {
   const originalJson = res.json.bind(res);
