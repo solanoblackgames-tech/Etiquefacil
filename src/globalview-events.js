@@ -6,6 +6,8 @@
  * - Outras contas e requisições sem login: só falhas 5xx, sem dados do cliente.
  */
 
+import { SESSION_USER_CHANGED } from "./session-user-guard.js";
+
 const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const ADMIN_ROLES = new Set(["owner", "account_admin", "admin"]);
 const MAX_INPUT_BODY_BYTES = 64 * 1024;
@@ -63,6 +65,18 @@ function inputOf(info) {
   return { input: info.body };
 }
 
+/**
+ * Login trocado em outra aba (session-user-guard): o ator do evento é o login do navegador,
+ * então o usuário que a tela mostrava vai no input, junto com o que a tela tentou enviar.
+ */
+function sessionChangedInput(info) {
+  const { input } = inputOf(info);
+  return { input: { expectedUserId: info.expectedUserId, ...(input !== undefined ? { body: input } : {}) } };
+}
+
+const inputFor = info =>
+  info.bodyCode === SESSION_USER_CHANGED && info.expectedUserId ? sessionChangedInput(info) : inputOf(info);
+
 const PROGRAMMING_ERRORS = new Set(["TypeError", "ReferenceError", "RangeError", "SyntaxError", "EvalError", "URIError"]);
 
 /**
@@ -83,10 +97,13 @@ export function isUnexpected(error) {
 /** Outras contas: valores entre aspas na mensagem (ex.: o que o cliente digitou) viram "…". */
 const maskQuoted = text => String(text).replace(/"[^"]*"/g, '"…"');
 
+const textOr = (value, fallback) => (typeof value === "string" && value ? value : fallback);
+
 function failureOf(info) {
   const { error, bodyError, status } = info;
   const message = error?.message || bodyError || `HTTP ${status}`;
-  const errorCode = typeof error?.code === "string" && error.code ? error.code : `HTTP_${status}`;
+  // Código do erro real; senão o que a rota respondeu no corpo (ex.: SESSION_USER_CHANGED); senão o HTTP.
+  const errorCode = textOr(error?.code, textOr(info.bodyCode, `HTTP_${status}`));
   return {
     message,
     errorCode,
@@ -140,7 +157,7 @@ export function eventForResponse(info, { tenantIds }) {
 
   if (!unexpected) {
     if (!operation) return null;
-    return { ...base(info, "warning", false), ...actorOf(user), ...entityOf(info.params), ...inputOf(info), ...failureOf(info) };
+    return { ...base(info, "warning", false), ...actorOf(user), ...entityOf(info.params), ...inputFor(info), ...failureOf(info) };
   }
 
   if (!operation) {

@@ -205,3 +205,38 @@ test("review #1: other accounts' unexpected errors are sent anonymously with quo
   absent(ev, "actorId", "actorName", "input", "entityType", "entityId");
   assert.equal(eventForResponse(info({ endUser: other, status: 400, error: new Error("Informe o lote.") }), opts), null);
 });
+
+test("the code in the response body becomes the errorCode", () => {
+  const ev = eventForResponse(
+    info({ startUser: oper, endUser: oper, status: 409, bodyError: "Confira os dados", bodyCode: "review_required_before_print" }),
+    opts
+  );
+  assert.equal(ev.errorCode, "review_required_before_print");
+});
+
+test("login changed in another tab: the user the screen showed goes in the input", () => {
+  const ev = eventForResponse(
+    info({
+      startUser: oper,
+      endUser: oper,
+      status: 409,
+      params: {},
+      routePath: null,
+      path: "/api/transfer-lots/t1/scan",
+      body: { code: "ABC123" },
+      bodyError: "Esta tela estava aberta com outro usuario.",
+      bodyCode: "SESSION_USER_CHANGED",
+      expectedUserId: "u7"
+    }),
+    opts
+  );
+  assert.equal(ev.kind, "warning");
+  assert.equal(ev.actorId, "u2");
+  assert.equal(ev.errorCode, "SESSION_USER_CHANGED");
+  assert.deepEqual(ev.input, { expectedUserId: "u7", body: { code: "ABC123" } });
+});
+
+test("the expected user header alone does not change the input", () => {
+  const ev = eventForResponse(info({ startUser: oper, endUser: oper, status: 409, bodyError: "x", expectedUserId: "u2" }), opts);
+  assert.deepEqual(ev.input, { qty: 2 });
+});

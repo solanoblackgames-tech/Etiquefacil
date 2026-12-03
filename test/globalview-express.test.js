@@ -278,3 +278,22 @@ test("review #2: with the observer before the session, logout still knows who le
   assert.equal(events[0].action, "auth.logout");
   assert.equal(events[0].actorId, "u1");
 });
+
+test("login changed in another tab: event keeps the code and the user the screen showed", async t => {
+  const { sessionUserGuard } = await import("../src/session-user-guard.js");
+  const events = capture();
+  const url = await start(t, admin, app => {
+    app.use("/api", sessionUserGuard());
+    app.post("/api/transfer-lots/:transferLotId/scan", (_req, res) => res.json({ ok: true }));
+  });
+  const res = await fetch(`${url}/api/transfer-lots/t1/scan`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-expected-user": "u7" },
+    body: JSON.stringify({ code: "ABC123" })
+  });
+  assert.equal(res.status, 409);
+  await waitFor(() => events.length === 1);
+  assert.equal(events[0].errorCode, "SESSION_USER_CHANGED");
+  assert.equal(events[0].actorId, "u1");
+  assert.deepEqual(events[0].input, { expectedUserId: "u7", body: { code: "ABC123" } });
+});

@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import { flushGlobalview, track } from "./globalview.js";
 import { actorOf, eventForResponse, inOperation } from "./globalview-events.js";
+import { EXPECTED_USER_HEADER } from "./session-user-guard.js";
 
 /**
  * O estado da requisição fica na própria resposta (e não num AsyncLocalStorage):
@@ -28,7 +29,7 @@ export function observeApi({ tenantIds }) {
   return (req, res, next) => {
     try {
       const started = Date.now();
-      const scope = { error: null, bodyError: null, startUser: req.session?.user ?? null };
+      const scope = { error: null, bodyError: null, bodyCode: null, startUser: req.session?.user ?? null };
       res[SCOPE] = scope;
       const requestId = randomUUID();
 
@@ -36,6 +37,8 @@ export function observeApi({ tenantIds }) {
       res.json = body => {
         try {
           if (body && typeof body.error === "string") scope.bodyError = body.error;
+          // Código da resposta (ex.: SESSION_USER_CHANGED): diz o que houve melhor que o HTTP_409.
+          if (body && typeof body.code === "string" && body.code) scope.bodyCode = body.code;
         } catch {
           // só observação
         }
@@ -57,6 +60,9 @@ export function observeApi({ tenantIds }) {
               contentLength: Number(req.headers["content-length"] || 0),
               error: scope.error,
               bodyError: scope.bodyError,
+              bodyCode: scope.bodyCode,
+              // Usuário que a tela mostra (session-user-guard); o ator do evento é o login do navegador.
+              expectedUserId: String(req.headers[EXPECTED_USER_HEADER] || "").trim() || null,
               durationMs: Date.now() - started,
               requestId,
               now: new Date()
