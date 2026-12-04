@@ -9,6 +9,7 @@ import { findApprovedProductHistory, findProductHistory, getBlingProducts, summa
 import { insertRows } from "./pg-bulk.js";
 import { DEFAULT_NCM_BY_CATEGORY } from "./ncm-categories.js";
 import { normalizeWmsDeposits } from "./wms-labels.js";
+import { triageDiagnosisBlockReason } from "./triage-diagnosis-guard.js";
 import {
   WMS_UNIT_STATUS,
   assertValidWmsPosition,
@@ -2084,6 +2085,11 @@ export async function updateTriageDiagnosis({ userId, code, operatorUserId = nul
   const diagnosis = String(payload.diagnosis ?? payload.description ?? payload.descricaoDiagnostico ?? payload.descricao_diagnostico ?? "").trim();
   const diagnosisPhoto = normalizeTriageDiagnosisPhoto(payload.diagnosisPhoto ?? payload.photo ?? payload.foto ?? "");
   const gradeAvaliada = normalizeGradeValue(payload.gradeAvaliada ?? payload.grade_avaliada ?? payload.gradeTestada ?? payload.grade_testada ?? payload.grade);
+  // "OK venda direta" so sai com grade aceita e sem detalhe na descricao. Adicionar foto a um laudo ja salvo nao reabre isso.
+  if (!photoOnly) {
+    const blockReason = triageDiagnosisBlockReason({ diagnosisCondition, gradeAvaliada, diagnosis });
+    if (blockReason) throw new Error(blockReason);
+  }
   const serial = !photoOnly && payload.serial !== undefined ? String(payload.serial || "").trim() : null;
   const securitySealCode = !photoOnly && payload.securitySealCode !== undefined ? normalizeCode(payload.securitySealCode) : null;
   if (serial !== null) await ensureTriageSerialAvailable({ userId, serial, ignoreCode: code });
