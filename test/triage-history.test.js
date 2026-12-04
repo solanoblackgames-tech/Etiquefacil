@@ -279,7 +279,7 @@ test("triage stats rows can be filtered by lot for export", async () => {
       userId: "owner-1",
       code: first.code,
       operatorUserId: "owner-1",
-      payload: { diagnosisCondition: "OK_VENDA_DIRETA", diagnosis: "Laudo aprovado", destination: "VENDA_DIRETA" }
+      payload: { diagnosisCondition: "OK_VENDA_DIRETA", gradeAvaliada: "A", diagnosis: "Laudo aprovado", destination: "VENDA_DIRETA" }
     });
     const db = await readDb();
     db.transferLots.push({

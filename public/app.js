@@ -14264,6 +14264,12 @@ async function handleTriageDetailSubmit(event) {
   } catch (error) {
     message.textContent = error.message;
     if (/numero de serie/i.test(error.message)) openTriageEditOnSerial();
+    // Trava do "OK venda direta": leva o operador ao campo que precisa corrigir, sem perder fotos nem descricao.
+    if (/OK venda direta|^Grade /i.test(error.message)) {
+      const field = /descricao/i.test(error.message) ? "diagnosis" : "gradeAvaliada";
+      const target = event.target.elements?.[field];
+      target?.focus();
+    }
   }
 }
 
