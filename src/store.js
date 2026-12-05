@@ -10,6 +10,7 @@ import { insertRows } from "./pg-bulk.js";
 import { DEFAULT_NCM_BY_CATEGORY } from "./ncm-categories.js";
 import { normalizeWmsDeposits } from "./wms-labels.js";
 import { triageDiagnosisBlockReason } from "./triage-diagnosis-guard.js";
+import { assertLaudoFitsBag, BAG_CLOSE_OPEN_REFUSAL, BAG_CLOSE_TOTAL_REFUSAL, BAG_TOTAL_AFTER_PIECES_REFUSAL, BAG_TOTAL_MISMATCH_REFUSAL, bagDestinationOf, bagTriageItemIdsNotSentToBling, destinationDepositName, EXIT_BAG_RECEIVE_REFUSAL, findTriageDiagnosisOption, isExitBag, laudoDepositFor, normalizeText } from "./bags.js";
 import {
   WMS_UNIT_STATUS,
   assertValidWmsPosition,
@@ -42,7 +43,8 @@ const DEFAULT_PG_POOL_MAX = 10;
 let pool;
 let storeReady;
 let blingSyncJobsNullableLotIdReady = false;
-let wmsUnitTablesReady = false;
+let wmsUnitTablesReady = null;
+let wmsExpeditionTablesReady = null;
 let localWmsWrites = Promise.resolve();
 export const WMS_BLING_ENTRY_JOB = "wms_inventory_entry";
 
@@ -1033,6 +1035,35 @@ export async function recordOperatorActivity(user, action, metadata = {}) {
 
   return serializeLocalWmsWrite(async () => {
     const db = await readDb();
+    db.operatorActivities.push(activity);
+    await writeDb(db);
+    return activity;
+  });
+}
+
+// Atividade gravada sem sessao (ex.: fila do Bling): sem operador conhecido, o dono e o ator.
+export async function recordWorkspaceActivity({ ownerUserId, operatorUserId = null, action, metadata = {} }) {
+  if (!ownerUserId || !action) return null;
+  await ensureStore();
+  const activity = {
+    id: randomUUID(),
+    ownerUserId,
+    operatorUserId: operatorUserId || ownerUserId,
+    action,
+    metadata,
+    createdAt: new Date().toISOString()
+  };
+  if (hasPostgres()) {
+    await query(
+      `insert into operator_activities (id, owner_user_id, operator_user_id, action, metadata, created_at)
+       values ($1, $2, $3, $4, $5, $6)`,
+      [activity.id, activity.ownerUserId, activity.operatorUserId, activity.action, JSON.stringify(activity.metadata || {}), activity.createdAt]
+    );
+    return activity;
+  }
+  return serializeLocalWmsWrite(async () => {
+    const db = await readDb();
+    db.operatorActivities = db.operatorActivities || [];
     db.operatorActivities.push(activity);
     await writeDb(db);
     return activity;
@@ -2090,6 +2121,7 @@ export async function updateTriageDiagnosis({ userId, code, operatorUserId = nul
     const blockReason = triageDiagnosisBlockReason({ diagnosisCondition, gradeAvaliada, diagnosis });
     if (blockReason) throw new Error(blockReason);
   }
+  if (!photoOnly) await assertRediagnosisAllowedForBag({ userId, code, settings: triageSettings, diagnosisCondition, destination });
   const serial = !photoOnly && payload.serial !== undefined ? String(payload.serial || "").trim() : null;
   const securitySealCode = !photoOnly && payload.securitySealCode !== undefined ? normalizeCode(payload.securitySealCode) : null;
   if (serial !== null) await ensureTriageSerialAvailable({ userId, serial, ignoreCode: code });
@@ -4413,7 +4445,8 @@ export async function listTransferLots(userId, { recentDays = null, query: searc
     const reports = lotIds.length
       ? await query("select * from transfer_divergence_reports where transfer_lot_id = any($1::text[]) order by created_at desc", [lotIds])
       : { rows: [] };
-    return summarizeTransferLots(lots.rows.map(transferLotFromRow), items.rows.map(transferItemFromRow), reports.rows.map(transferDivergenceReportFromRow));
+    const pgLots = lots.rows.map(transferLotFromRow);
+    return summarizeTransferLots(pgLots, items.rows.map(transferItemFromRow), reports.rows.map(transferDivergenceReportFromRow), await bagSettingsFor(userId, pgLots));
   }
 
   const db = await readDb();
@@ -4430,7 +4463,7 @@ export async function listTransferLots(userId, { recentDays = null, query: searc
     const since = Date.now() - days * 24 * 60 * 60 * 1000;
     userLots = userLots.filter((lot) => new Date(lot.createdAt).getTime() > since || TRANSFER_LOT_ACTIVE_STATUSES.includes(lot.status));
   }
-  return summarizeTransferLots(userLots, allItems.map(transferItemWithoutPhoto), db.transferDivergenceReports || []);
+  return summarizeTransferLots(userLots, allItems.map(transferItemWithoutPhoto), db.transferDivergenceReports || [], await bagSettingsFor(userId, userLots));
 }
 
 /** Para a lista: tira o conteúdo da foto e diz só se ela existe. */
@@ -4449,13 +4482,13 @@ export async function getTransferLotDetail(userId, transferLotId) {
       query(`${transferItemsWithTriageCodeQuery("ti.transfer_lot_id = $1")} order by ti.created_at asc`, [lot.id]),
       query("select * from transfer_divergence_reports where transfer_lot_id = $1 order by created_at desc", [lot.id])
     ]);
-    return summarizeTransferLot(lot, items.rows.map(transferItemFromRow), reports.rows.map(transferDivergenceReportFromRow));
+    return summarizeTransferLot(lot, items.rows.map(transferItemFromRow), reports.rows.map(transferDivergenceReportFromRow), await bagSettingsFor(userId, [lot]));
   }
 
   const db = await readDb();
   const lot = (db.transferLots || []).find((item) => item.id === transferLotId && item.userId === userId);
   if (!lot) return null;
-  return summarizeTransferLot(lot, db.transferItems || [], db.transferDivergenceReports || []);
+  return summarizeTransferLot(lot, db.transferItems || [], db.transferDivergenceReports || [], await bagSettingsFor(userId, [lot]));
 }
 
 export async function getTriageTransferLot(userId, triageItemId) {
@@ -4497,13 +4530,13 @@ export async function getPublicTransferLotDetail(transferLotId) {
       query(`${transferItemsWithTriageCodeQuery("ti.transfer_lot_id = $1")} order by ti.created_at asc`, [lot.id]),
       query("select * from transfer_divergence_reports where transfer_lot_id = $1 order by created_at desc", [lot.id])
     ]);
-    return summarizeTransferLot(lot, items.rows.map(transferItemFromRow), reports.rows.map(transferDivergenceReportFromRow));
+    return summarizeTransferLot(lot, items.rows.map(transferItemFromRow), reports.rows.map(transferDivergenceReportFromRow), await bagSettingsFor(lot.userId, [lot]));
   }
 
   const db = await readDb();
   const lot = (db.transferLots || []).find((item) => item.id === transferLotId);
   if (!lot) return null;
-  return summarizeTransferLot(lot, db.transferItems || [], db.transferDivergenceReports || []);
+  return summarizeTransferLot(lot, db.transferItems || [], db.transferDivergenceReports || [], await bagSettingsFor(lot.userId, [lot]));
 }
 
 export async function listWmsExpedition(userId) {
@@ -4897,6 +4930,8 @@ export async function reportTransferLotDivergence({ userId = null, transferLotId
   const db = await readDb();
   const lot = (db.transferLots || []).find((item) => item.id === transferLotId && (!userId || item.userId === userId));
   if (!lot) throw notFound("Remessa de transferencia nao encontrada.");
+  bagRefusalForBaggedLotJson(db, lot);
+  await assertBagReceivable(lot);
   db.transferDivergenceReports = db.transferDivergenceReports || [];
   db.transferDivergenceReports.push(report);
   if (lot.status !== "synced") lot.status = "divergent";
@@ -4981,7 +5016,13 @@ function buildTransferLotRecord({
     diagnosisCondition: diagnosisCondition || "",
     triageDestination: triageDestination || "",
     wmsEnabled: Boolean(wmsEnabled),
-    wmsPrefix: String(wmsPrefix || "").trim()
+    wmsPrefix: String(wmsPrefix || "").trim(),
+    bagDestination: "",
+    baggedIntoTransferLotId: "",
+    dispatchAuction: "",
+    dispatchCarrier: "",
+    dispatchedAt: null,
+    dispatchedByUserId: null
   };
 }
 
@@ -5000,9 +5041,21 @@ function formatCompactDate(value) {
   return `${day}${month}${year}`;
 }
 
-export async function createTransferLot({ userId, descricao = "", depositoOrigem, depositoDestino, type = "transferencia", tipo = "", createdByUserId = null }) {
+export async function createTransferLot({ userId, descricao = "", depositoOrigem, depositoDestino, type = "transferencia", tipo = "", createdByUserId = null, bagDestination = "" }) {
   await ensureStore();
   type = normalizeTransferLotType(type || tipo);
+  let bagSettings = null;
+  let bagWms = null;
+  const bagCode = String(bagDestination || "").trim();
+  if (bagCode) {
+    bagSettings = await getUserTriageTransferSettings(userId);
+    const bag = bagDestinationOf(bagSettings, bagCode);
+    type = "transferencia";
+    depositoOrigem = bag.depositoOrigem;
+    depositoDestino = bag.depositoDestino;
+    bagDestination = bag.code;
+    bagWms = triageDestinationWmsConfig(bagSettings, bag.depositoDestino);
+  }
   const depositoOrigemValue = String(depositoOrigem || (type === "leilao" ? "Geral" : "")).trim();
   const depositoDestinoValue = String(depositoDestino || (type === "leilao" ? "Leilao" : "")).trim();
   if (!depositoOrigemValue) throw new Error("Informe o estoque de origem.");
@@ -5018,8 +5071,9 @@ export async function createTransferLot({ userId, descricao = "", depositoOrigem
       type,
       createdByUserId
     });
+    applyBagFieldsToLot(lot, bagDestination, bagWms);
     await insertTransferLotRows(null, [lot]);
-    return summarizeTransferLot(lot, []);
+    return summarizeTransferLot(lot, [], [], bagSettings);
   }
 
   const db = await readDb();
@@ -5031,19 +5085,152 @@ export async function createTransferLot({ userId, descricao = "", depositoOrigem
     type,
     createdByUserId
   });
+  applyBagFieldsToLot(lot, bagDestination, bagWms);
   db.transferLots.push(lot);
   await writeDb(db);
-  return summarizeTransferLot(lot, []);
+  return summarizeTransferLot(lot, [], [], bagSettings);
+}
+
+function applyBagFieldsToLot(lot, bagDestination, wmsConfig) {
+  if (!bagDestination) return;
+  lot.bagDestination = bagDestination;
+  lot.wmsEnabled = Boolean(wmsConfig);
+  lot.wmsPrefix = String(wmsConfig?.prefix || "").trim();
+}
+
+// Configuracoes de triagem so sao lidas quando algum lote da lista e bag.
+async function bagSettingsFor(userId, lots) {
+  return (lots || []).some((lot) => lot.bagDestination) ? await getUserTriageTransferSettings(userId) : null;
+}
+
+// Rediagnostico para outro deposito e recusado (antes de salvar o laudo) quando o laudo esta numa bag ja liberada.
+async function assertRediagnosisAllowedForBag({ userId, code, settings, diagnosisCondition, destination }) {
+  const newDeposit = laudoDepositFor(settings, { diagnosisCondition, destination }) || "";
+  let bag = null;
+  if (hasPostgres()) {
+    // bag sincronizada conta como sincronizado: o laudo segue o fluxo normal (novo automatico)
+    const result = await query(
+      `select bag.* from transfer_lots bag
+       join transfer_lots auto on auto.bagged_into_transfer_lot_id = bag.id
+       join triage_items ti on ti.id = auto.triage_item_id
+       where ti.user_id = $1 and upper(ti.code) = upper($2) and auto.user_id = $1 and auto.source = 'triage' and auto.status = 'bagged'
+         and bag.status <> 'synced'
+       order by auto.created_at desc
+       limit 1`,
+      [userId, normalizeCode(code)]
+    );
+    bag = result.rows[0] ? transferLotFromRow(result.rows[0]) : null;
+  } else {
+    const db = await readDb();
+    const laudo = (db.triageItems || []).find((candidate) => candidate.userId === userId && normalizeCode(candidate.code) === normalizeCode(code));
+    const auto = laudo ? activeBaggedTriageTransferJson(db, userId, laudo.id) : null;
+    bag = auto ? (db.transferLots || []).find((candidate) => candidate.id === auto.baggedIntoTransferLotId) : null;
+  }
+  if (bag && bag.status !== "open" && normalizeText(bag.depositoDestino) !== normalizeText(newDeposit)) {
+    throw new Error(`Este laudo esta na bag ${bag.name}, ja liberada.`);
+  }
+}
+
+// Automatico "na bag" cuja bag ja foi sincronizada e estado final, como um automatico sincronizado.
+function isBaggedIntoSyncedBagJson(db, lot) {
+  if (lot?.status !== "bagged") return false;
+  return (db.transferLots || []).some((candidate) => candidate.id === lot.baggedIntoTransferLotId && candidate.status === "synced");
+}
+
+function activeBaggedTriageTransferJson(db, userId, triageItemId) {
+  return (db.transferLots || [])
+    .filter((candidate) => candidate.userId === userId && candidate.source === "triage" && candidate.triageItemId === triageItemId &&
+      candidate.status === "bagged" && !isBaggedIntoSyncedBagJson(db, candidate))
+    .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))[0] || null;
+}
+
+// Pg: mesma regra (a = alias do automatico).
+const PG_NOT_IN_SYNCED_BAG = "not (a.status = 'bagged' and exists (select 1 from transfer_lots b where b.id = a.bagged_into_transfer_lot_id and b.status = 'synced'))";
+const PG_PEEK_ACTIVE_BAGGED = `select a.bagged_into_transfer_lot_id from transfer_lots a
+  where a.user_id = $1 and a.source = 'triage' and a.triage_item_id = $2 and a.status = 'bagged' and ${PG_NOT_IN_SYNCED_BAG}
+  order by a.created_at desc limit 1`;
+
+// Sob o lock do laudo, o automatico aponta para outra bag que nao travamos: se ela existe, um scan
+// concorrente ensacou o laudo (tentar de novo pega a bag certa na ordem bag -> laudo -> automatico).
+// A leitura e sem lock (travar agora inverteria a ordem); uma bag apagada nao volta, entao "nao existe" e estavel.
+async function assertBagStillGonePg(client, bagId) {
+  if (!bagId) return;
+  const found = await client.query("select id from transfer_lots where id = $1 limit 1", [bagId]);
+  if (found.rows.length) throw Object.assign(new Error("Este laudo mudou de bag; tente novamente."), { staleBagPeek: true });
+}
+
+// O chamador refaz a transacao inteira (peek novo ja ve a bag que o scan concorrente travou e gravou).
+async function retryOnStaleBagPeek(run, attempts = 3) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await run();
+    } catch (error) {
+      if (!error?.staleBagPeek || attempt >= attempts) throw error;
+    }
+  }
+}
+
+// Rediagnostico sem transferencia: o laudo sai da bag se ela ainda esta aberta (bag liberada nao muda).
+async function takeLaudoOutOfOpenBag({ userId, triageItemId }) {
+  if (!triageItemId) return;
+  if (hasPostgres()) {
+    await retryOnStaleBagPeek(async () => {
+      const client = await getPgPool().connect();
+      try {
+        await client.query("begin");
+        // ordem de locks: bag -> laudo -> agrupamento automatico
+        const peek = await client.query(PG_PEEK_ACTIVE_BAGGED, [userId, triageItemId]);
+        const bagId = peek.rows[0]?.bagged_into_transfer_lot_id || "";
+        let bag = null;
+        if (bagId) {
+          const bagResult = await client.query("select * from transfer_lots where id = $1 and user_id = $2 limit 1 for update", [bagId, userId]);
+          bag = bagResult.rows[0] ? transferLotFromRow(bagResult.rows[0]) : null;
+        }
+        await client.query("select id from triage_items where id = $1 for update", [triageItemId]);
+        const autoResult = await client.query(
+          `select * from transfer_lots a
+           where a.user_id = $1 and a.source = 'triage' and a.triage_item_id = $2 and a.status = 'bagged' and ${PG_NOT_IN_SYNCED_BAG}
+           order by a.created_at desc limit 1 for update`,
+          [userId, triageItemId]
+        );
+        const auto = autoResult.rows[0] ? transferLotFromRow(autoResult.rows[0]) : null;
+        if (auto && (!bag || bag.id !== auto.baggedIntoTransferLotId)) {
+          // o peek (sem lock) nao viu a bag atual; bag sumida fica como no JSON (nada a tirar)
+          await assertBagStillGonePg(client, auto.baggedIntoTransferLotId);
+        } else if (auto && bag?.status === "open") {
+          await client.query("delete from transfer_items where transfer_lot_id = $1 and triage_item_id = $2", [bag.id, triageItemId]);
+          await restoreBaggedTriageTransferPg(client, { userId, bagId: bag.id, triageItemId });
+        }
+        await client.query("commit");
+      } catch (error) {
+        await client.query("rollback");
+        throw error;
+      } finally {
+        client.release();
+      }
+    });
+    return;
+  }
+  const db = await readDb();
+  const auto = activeBaggedTriageTransferJson(db, userId, triageItemId);
+  const bag = auto && (db.transferLots || []).find((candidate) => candidate.id === auto.baggedIntoTransferLotId);
+  if (!bag || bag.status !== "open") return;
+  db.transferItems = (db.transferItems || []).filter((candidate) => !(candidate.transferLotId === bag.id && candidate.triageItemId === triageItemId));
+  restoreBaggedTriageTransferJson(db, bag, triageItemId);
+  await writeDb(db);
 }
 
 export async function createOrUpdateTriageTransfer({ userId, item, createdByUserId = null, settings = null }) {
   await ensureStore();
   const triageSettings = normalizeTriageTransferSettings(settings || await getUserTriageTransferSettings(userId));
   const rule = findTriageDiagnosisOption(triageSettings, item?.diagnosisCondition);
-  if (!triageSettings.enabled || !rule?.transferEnabled) return { status: "skipped", reason: "disabled" };
+  if (!triageSettings.enabled || !rule?.transferEnabled) {
+    await takeLaudoOutOfOpenBag({ userId, triageItemId: item?.id });
+    return { status: "skipped", reason: "disabled" };
+  }
 
   const depositoOrigem = String(rule.depositOrigin || triageSettings.defaultOriginDeposit || "").trim();
-  const depositoDestino = String(rule.depositDestination || destinationDepositName(triageSettings, rule.destination || item?.destination) || "").trim();
+  const depositoDestino = laudoDepositFor(triageSettings, item) || "";
   if (!depositoOrigem) throw new Error("Configure o deposito de origem da regra de triagem.");
   if (!depositoDestino) throw new Error("Configure o deposito de destino da regra de triagem.");
   if (normalizeText(depositoOrigem) === normalizeText(depositoDestino)) throw new Error("Origem e destino da regra de triagem precisam ser diferentes.");
@@ -5056,72 +5243,119 @@ export async function createOrUpdateTriageTransfer({ userId, item, createdByUser
   const wmsPrefix = wmsConfig?.prefix || "";
 
   if (hasPostgres()) {
-    const client = await getPgPool().connect();
-    try {
-      await client.query("begin");
-      await ensureTransferLotTriageColumnsPg(client);
-      const existingResult = await client.query(
-        "select * from transfer_lots where user_id = $1 and source = 'triage' and triage_item_id = $2 and status <> 'synced' order by created_at desc limit 1 for update",
-        [userId, item.id]
-      );
-      let lot = existingResult.rows[0] ? transferLotFromRow(existingResult.rows[0]) : null;
-      let status = "updated";
-      if (lot) {
-        await client.query(
-          `update transfer_lots
-           set descricao = $2, deposito_origem = $3, deposito_destino = $4, status = 'waiting_store',
-               diagnosis_condition = $5, triage_destination = $6, wms_enabled = $7, wms_prefix = $8
-           where id = $1`,
-          [lot.id, descricao, depositoOrigem, depositoDestino, item.diagnosisCondition || "", rule.destination || item.destination || "", wmsEnabled, wmsPrefix]
+    await ensureTransferLotTriageColumnsPg(); // DDL fora da transacao (memoizado por processo)
+    await ensureTransferItemWmsColumnsPg();
+    return retryOnStaleBagPeek(async () => {
+      const client = await getPgPool().connect();
+      try {
+        await client.query("begin");
+        // ordem de locks: bag -> laudo -> agrupamento automatico (igual ao scan da bag)
+        const peek = await client.query(PG_PEEK_ACTIVE_BAGGED, [userId, item.id]);
+        const peekedBagId = peek.rows[0]?.bagged_into_transfer_lot_id || "";
+        let bag = null;
+        if (peekedBagId) {
+          const bagResult = await client.query("select * from transfer_lots where id = $1 and user_id = $2 limit 1 for update", [peekedBagId, userId]);
+          bag = bagResult.rows[0] ? transferLotFromRow(bagResult.rows[0]) : null;
+        }
+        await client.query("select id from triage_items where id = $1 for update", [item.id]);
+        // automatico "na bag" de bag sincronizada e final (como synced): rediagnostico cria um novo
+        const existingResult = await client.query(
+          `select * from transfer_lots a
+           where a.user_id = $1 and a.source = 'triage' and a.triage_item_id = $2 and a.status <> 'synced' and ${PG_NOT_IN_SYNCED_BAG}
+           order by a.created_at desc limit 1 for update`,
+          [userId, item.id]
         );
-        lot = { ...lot, descricao, depositoOrigem, depositoDestino, status: "waiting_store", diagnosisCondition: item.diagnosisCondition || "", triageDestination: rule.destination || item.destination || "", wmsEnabled, wmsPrefix };
-        await client.query("delete from transfer_items where transfer_lot_id = $1", [lot.id]);
-      } else {
-        const creatorId = createdByUserId || userId;
-        const [creatorResult, sequenceResult] = await Promise.all([
-          client.query("select * from users where id = $1 limit 1", [creatorId]),
-          client.query(
-            "select count(*)::int as total from transfer_lots where user_id = $1 and coalesce(created_by_user_id, user_id) = $2",
-            [userId, creatorId]
-          )
-        ]);
-        lot = buildTransferLotRecord({
-          userId,
-          descricao,
-          depositoOrigem,
-          depositoDestino,
-          createdByUserId,
-          creator: creatorResult.rows[0] ? userFromRow(creatorResult.rows[0]) : null,
-          sequence: Number(sequenceResult.rows[0]?.total || 0) + 1,
-          source: "triage",
-          triageItemId: item.id,
-          diagnosisCondition: item.diagnosisCondition || "",
-          triageDestination: rule.destination || item.destination || "",
-          wmsEnabled,
-          wmsPrefix
-        });
-        lot.status = "waiting_store";
-        await insertTransferLotRows(client, [lot]);
-        status = "created";
+        let lot = existingResult.rows[0] ? transferLotFromRow(existingResult.rows[0]) : null;
+        let status = "updated";
+        if (lot?.status === "bagged") {
+          if (!bag || bag.id !== lot.baggedIntoTransferLotId) {
+            // so devolve se a bag realmente nao existe; se existe, um scan concorrente ensacou o laudo
+            await assertBagStillGonePg(client, lot.baggedIntoTransferLotId);
+            await client.query("update transfer_lots set status = 'waiting_store', bagged_into_transfer_lot_id = '' where id = $1 and status = 'bagged'", [lot.id]);
+            lot = { ...lot, status: "waiting_store", baggedIntoTransferLotId: "" };
+          } else {
+            if (normalizeText(bag.depositoDestino) === normalizeText(depositoDestino)) {
+              await client.query("commit");
+              return { status, lot: await getTransferLotDetail(userId, lot.id) };
+            }
+            if (bag.status !== "open") throw new Error(`Este laudo esta na bag ${bag.name}, ja liberada.`);
+            await client.query("delete from transfer_items where transfer_lot_id = $1 and triage_item_id = $2", [bag.id, item.id]);
+            await restoreBaggedTriageTransferPg(client, { userId, bagId: bag.id, triageItemId: item.id });
+            lot = { ...lot, status: "waiting_store", baggedIntoTransferLotId: "" };
+          }
+        }
+        if (lot) {
+          await client.query(
+            `update transfer_lots
+             set descricao = $2, deposito_origem = $3, deposito_destino = $4, status = 'waiting_store',
+                 diagnosis_condition = $5, triage_destination = $6, wms_enabled = $7, wms_prefix = $8
+             where id = $1`,
+            [lot.id, descricao, depositoOrigem, depositoDestino, item.diagnosisCondition || "", rule.destination || item.destination || "", wmsEnabled, wmsPrefix]
+          );
+          lot = { ...lot, descricao, depositoOrigem, depositoDestino, status: "waiting_store", diagnosisCondition: item.diagnosisCondition || "", triageDestination: rule.destination || item.destination || "", wmsEnabled, wmsPrefix };
+          await client.query("delete from transfer_items where transfer_lot_id = $1", [lot.id]);
+        } else {
+          const creatorId = createdByUserId || userId;
+          const [creatorResult, sequenceResult] = await Promise.all([
+            client.query("select * from users where id = $1 limit 1", [creatorId]),
+            client.query(
+              "select count(*)::int as total from transfer_lots where user_id = $1 and coalesce(created_by_user_id, user_id) = $2",
+              [userId, creatorId]
+            )
+          ]);
+          lot = buildTransferLotRecord({
+            userId,
+            descricao,
+            depositoOrigem,
+            depositoDestino,
+            createdByUserId,
+            creator: creatorResult.rows[0] ? userFromRow(creatorResult.rows[0]) : null,
+            sequence: Number(sequenceResult.rows[0]?.total || 0) + 1,
+            source: "triage",
+            triageItemId: item.id,
+            diagnosisCondition: item.diagnosisCondition || "",
+            triageDestination: rule.destination || item.destination || "",
+            wmsEnabled,
+            wmsPrefix
+          });
+          lot.status = "waiting_store";
+          await insertTransferLotRows(client, [lot]);
+          status = "created";
+        }
+        await insertTransferItemRows(client, [buildTransferItem(lot.id, transferProduct)]);
+        await client.query("commit");
+        return { status, lot: await getTransferLotDetail(userId, lot.id) };
+      } catch (error) {
+        await client.query("rollback");
+        throw error;
+      } finally {
+        client.release();
       }
-      await insertTransferItemRows(client, [buildTransferItem(lot.id, transferProduct)]);
-      await client.query("commit");
-      return { status, lot: await getTransferLotDetail(userId, lot.id) };
-    } catch (error) {
-      await client.query("rollback");
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   const db = await readDb();
   db.transferLots = db.transferLots || [];
   db.transferItems = db.transferItems || [];
   let lot = db.transferLots
-    .filter((candidate) => candidate.userId === userId && candidate.source === "triage" && candidate.triageItemId === item.id && candidate.status !== "synced")
+    .filter((candidate) => candidate.userId === userId && candidate.source === "triage" && candidate.triageItemId === item.id && candidate.status !== "synced" &&
+      !isBaggedIntoSyncedBagJson(db, candidate))
     .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))[0];
   let status = "updated";
+  if (lot?.status === "bagged") {
+    const bag = db.transferLots.find((candidate) => candidate.id === lot.baggedIntoTransferLotId);
+    if (bag) {
+      if (normalizeText(bag.depositoDestino) === normalizeText(depositoDestino)) {
+        return { status, lot: summarizeTransferLot(lot, db.transferItems || []) };
+      }
+      if (bag.status !== "open") throw new Error(`Este laudo esta na bag ${bag.name}, ja liberada.`);
+      db.transferItems = db.transferItems.filter((candidate) => !(candidate.transferLotId === bag.id && candidate.triageItemId === item.id));
+      restoreBaggedTriageTransferJson(db, bag, item.id);
+    } else {
+      lot.status = "waiting_store";
+      lot.baggedIntoTransferLotId = "";
+    }
+  }
   if (lot) {
     lot.descricao = descricao;
     lot.depositoOrigem = depositoOrigem;
@@ -5167,6 +5401,28 @@ export async function scanTransferLot({ userId, transferLotId, code, externalPro
   if (!lot) throw notFound("Lote de transferencia nao encontrado.");
   if (lot.status === "synced") throw new Error("Este lote ja foi enviado ao Bling.");
 
+  if (lot.bagDestination) {
+    if (lot.status !== "open") throw new Error(BAG_RELEASED_SCAN_REFUSAL);
+    const bagSettings = normalizeTriageTransferSettings(await getUserTriageTransferSettings(userId));
+    const triageItem = findBagTriageItemJson(db, userId, normalized);
+    const facts = bagScanFactsFromLots(bagLotFactsJson(db, triageItem), lot, newestTriageTransferJson(db, userId, triageItem));
+    const absorb = decideBagLaudoScan({ settings: bagSettings, triageItem, bag: lot, facts });
+    const triageProduct = transferProductFromTriageItem(triageItem);
+    if (absorb) {
+      const triageTransfer = (db.transferLots || []).find((candidate) => candidate.id === absorb.id);
+      triageTransfer.status = "bagged";
+      triageTransfer.baggedIntoTransferLotId = lot.id;
+    }
+    db.transferItems.push(buildTransferItem(lot.id, triageProduct));
+    await writeDb(db);
+    return {
+      status: "added",
+      product: triageProduct,
+      lot: summarizeTransferLot(lot, db.transferItems || [], db.transferDivergenceReports || [], bagSettings),
+      baggedTriageTransferLotId: absorb ? absorb.id : ""
+    };
+  }
+
   const product = isAuctionGrouping(lot)
     ? findAuctionGroupingTriageProduct(db, userId, normalized, lot.id) || findTransferProduct(db, userId, normalized) || normalizedExternalProduct
     : findTransferProduct(db, userId, normalized) || normalizedExternalProduct;
@@ -5188,12 +5444,18 @@ export async function releaseTransferLotForStore({ userId, transferLotId }) {
   await ensureStore();
   if (hasPostgres()) {
     const existing = await getTransferLotDetail(userId, transferLotId);
+    if (existing) await bagRefusalForBaggedLotPg({ query }, existing);
+    if (existing?.bagExit) throw new Error(EXIT_BAG_RELEASE_REFUSAL);
     const nextStatus = isAuctionGrouping(existing) ? "ready_sync" : "waiting_store";
     const result = await query(
-      "update transfer_lots set status = $3 where id = $1 and user_id = $2 and status <> 'synced' returning *",
+      "update transfer_lots set status = $3 where id = $1 and user_id = $2 and status <> 'synced' and status <> 'bagged' returning *",
       [transferLotId, userId, nextStatus]
     );
-    if (!result.rows.length) throw notFound("Lote de transferencia nao encontrado.");
+    if (!result.rows.length) {
+      const again = await getTransferLotDetail(userId, transferLotId);
+      if (again) await bagRefusalForBaggedLotPg({ query }, again);
+      throw notFound("Lote de transferencia nao encontrado.");
+    }
     return { lot: await getTransferLotDetail(userId, transferLotId) };
   }
 
@@ -5201,9 +5463,71 @@ export async function releaseTransferLotForStore({ userId, transferLotId }) {
   const lot = (db.transferLots || []).find((item) => item.id === transferLotId && item.userId === userId);
   if (!lot) throw notFound("Lote de transferencia nao encontrado.");
   if (lot.status === "synced") throw new Error("Este lote ja foi enviado ao Bling.");
+  bagRefusalForBaggedLotJson(db, lot);
+  if (lot.bagDestination && (await bagSettingsFor(userId, [lot]))?.destinations?.some((d) => d.code === lot.bagDestination && d.exit)) {
+    throw new Error(EXIT_BAG_RELEASE_REFUSAL);
+  }
   lot.status = isAuctionGrouping(lot) ? "ready_sync" : "waiting_store";
   await writeDb(db);
-  return { lot: summarizeTransferLot(lot, db.transferItems || []) };
+  return { lot: summarizeTransferLot(lot, db.transferItems || [], [], await bagSettingsFor(userId, [lot])) };
+}
+
+const EXIT_BAG_RELEASE_REFUSAL = "Use Registrar saida para esta bag.";
+
+function assertBagDispatchable(lot, settings, itemCount) {
+  const isExit = Boolean(lot.bagDestination) && (settings?.destinations || []).some((d) => d.code === lot.bagDestination && d.exit);
+  if (!isExit) throw new Error("Registrar saida so vale para bag de saida.");
+  if (lot.status !== "open") throw new Error("Esta bag ja foi liberada ou enviada.");
+  if (!itemCount) throw new Error("Bag sem itens para dar saida.");
+}
+
+// Saida da bag de leilao: grava quem levou, marca tudo como recebido e deixa pronta para o Bling.
+export async function registerBagDispatch({ userId, transferLotId, auctionName, carrierName, dispatchedByUserId = null }) {
+  await ensureStore();
+  const auction = String(auctionName || "").trim();
+  const carrier = String(carrierName || "").trim();
+  if (!auction) throw new Error("Informe para qual leilao vai.");
+  if (!carrier) throw new Error("Informe quem levou.");
+  const now = new Date().toISOString();
+  if (hasPostgres()) {
+    await ensureTransferLotTriageColumnsPg(); // DDL fora da transacao
+    await ensureTransferItemWmsColumnsPg();
+    const client = await getPgPool().connect();
+    try {
+      await client.query("begin");
+      const current = await client.query("select * from transfer_lots where id = $1 and user_id = $2 limit 1 for update", [transferLotId, userId]);
+      if (!current.rows[0]) throw notFound("Lote de transferencia nao encontrado.");
+      const lot = transferLotFromRow(current.rows[0]);
+      const count = await client.query("select count(*)::int as total from transfer_items where transfer_lot_id = $1", [lot.id]);
+      assertBagDispatchable(lot, lot.bagDestination ? await getUserTriageTransferSettings(userId) : null, count.rows[0].total);
+      await client.query("update transfer_items set quantidade_conferida = quantidade where transfer_lot_id = $1", [lot.id]);
+      await client.query(
+        "update transfer_lots set status = 'ready_sync', dispatch_auction = $3, dispatch_carrier = $4, dispatched_at = $5, dispatched_by_user_id = $6 where id = $1 and user_id = $2",
+        [lot.id, userId, auction, carrier, now, dispatchedByUserId || null]
+      );
+      await client.query("commit");
+    } catch (error) {
+      await client.query("rollback");
+      throw error;
+    } finally {
+      client.release();
+    }
+    return { lot: await getTransferLotDetail(userId, transferLotId) };
+  }
+
+  const db = await readDb();
+  const lot = (db.transferLots || []).find((item) => item.id === transferLotId && item.userId === userId);
+  if (!lot) throw notFound("Lote de transferencia nao encontrado.");
+  const items = (db.transferItems || []).filter((item) => item.transferLotId === lot.id);
+  assertBagDispatchable(lot, lot.bagDestination ? await getUserTriageTransferSettings(userId) : null, items.length);
+  for (const item of items) item.quantidadeConferida = Number(item.quantidade || 0);
+  lot.status = "ready_sync";
+  lot.dispatchAuction = auction;
+  lot.dispatchCarrier = carrier;
+  lot.dispatchedAt = now;
+  lot.dispatchedByUserId = dispatchedByUserId || null;
+  await writeDb(db);
+  return { lot: await getTransferLotDetail(userId, transferLotId) };
 }
 
 export async function receiveTransferLotScan({ userId, transferLotId, code, wmsLocation = "" }) {
@@ -5217,6 +5541,8 @@ export async function receiveTransferLotScan({ userId, transferLotId, code, wmsL
   if (!lot) throw notFound("Remessa de transferencia nao encontrada.");
   if (lot.status === "synced") throw new Error("Esta transferencia ja foi enviada ao Bling.");
   if (lot.status === "open") throw new Error("A remessa ainda nao foi liberada pelo CD.");
+  bagRefusalForBaggedLotJson(db, lot);
+  await assertBagReceivable(lot);
   const normalizedWmsLocation = await resolveTransferWmsLocation(lot, wmsLocation);
 
   const item = findTransferItemForReceive(db.transferItems || [], lot.id, normalized, db.triageItems || []);
@@ -5242,6 +5568,8 @@ export async function receivePublicTransferLotScan({ transferLotId, code, wmsLoc
   if (!lot) throw notFound("Remessa de transferencia nao encontrada.");
   if (lot.status === "synced") throw new Error("Esta transferencia ja foi enviada ao Bling.");
   if (lot.status === "open") throw new Error("A remessa ainda nao foi liberada pelo CD.");
+  bagRefusalForBaggedLotJson(db, lot);
+  await assertBagReceivable(lot);
   const normalizedWmsLocation = await resolveTransferWmsLocation(lot, wmsLocation);
 
   const item = findTransferItemForReceive(db.transferItems || [], lot.id, normalized, db.triageItems || []);
@@ -5268,6 +5596,8 @@ export async function forceReceivePublicTransferLotScan({ transferLotId, code, r
   if (!lot) throw notFound("Remessa de transferencia nao encontrada.");
   if (lot.status === "synced") throw new Error("Esta transferencia ja foi enviada ao Bling.");
   if (lot.status === "open") throw new Error("A remessa ainda nao foi liberada pelo CD.");
+  bagRefusalForBaggedLotJson(db, lot);
+  await assertBagReceivable(lot);
   const normalizedWmsLocation = await resolveTransferWmsLocation(lot, wmsLocation);
 
   const product = findTransferProduct(db, lot.userId, normalized);
@@ -5309,40 +5639,59 @@ export async function forceReceivePublicTransferLotScan({ transferLotId, code, r
   return { status: "forced", item, occurrence, lot: summarizeTransferLot(lot, db.transferItems || []) };
 }
 
+// Estrutura ja enviada ao Bling nao volta: desfazer a bipagem nao mexe mais nela.
+const UNDO_SYNCED_REFUSAL = "Esta transferencia ja foi enviada ao Bling.";
+
 export async function undoPublicTransferLotScan({ transferLotId, itemId }) {
   await ensureStore();
   if (hasPostgres()) {
-    const result = await query(
-      "update transfer_items set quantidade_conferida = greatest(quantidade_conferida - 1, 0) where id = $1 and transfer_lot_id = $2 returning *",
-      [itemId, transferLotId]
-    );
-    if (!result.rows.length) return null;
-    const changedItem = transferItemFromRow(result.rows[0]);
-    await ensureWmsExpeditionTablesPg();
-    const undoneUnit = await query(
-      `delete from wms_units where id = (
-         select id from wms_units where transfer_item_id = $1 and status = 'stored' order by created_at desc limit 1
-       ) returning *`,
-      [itemId]
-    );
-    if (undoneUnit.rows[0]) {
-      const unit = wmsUnitFromRow(undoneUnit.rows[0]);
-      await insertWmsMovementRows({ query }, [buildWmsMovement({ userId: unit.userId, unit, type: "estorno_entrada", fromLocation: unit.location, reason: "Bipagem desfeita na entrada" })]);
-    }
-    if (Number(changedItem.quantidade || 0) === 0 && Number(changedItem.quantidadeConferida || 0) === 0) {
-      await query("delete from transfer_items where id = $1 and transfer_lot_id = $2", [itemId, transferLotId]);
-    }
-    const lotResult = await query("select * from transfer_lots where id = $1 limit 1", [transferLotId]);
-    const lot = lotResult.rows[0] && transferLotFromRow(lotResult.rows[0]);
-    if (lot) {
-      const itemsResult = await query("select * from transfer_items where transfer_lot_id = $1", [transferLotId]);
-      updateTransferLotReceivingStatus(lot, itemsResult.rows.map(transferItemFromRow));
-      await query("update transfer_lots set status = $2 where id = $1", [transferLotId, lot.status]);
+    await ensureWmsExpeditionTablesPg(); // DDL fora da transacao
+    const client = await getPgPool().connect();
+    try {
+      await client.query("begin");
+      // mesma ordem do recebimento (estrutura -> item): o status recalculado nao corre com outra bipagem
+      const lotResult = await client.query("select * from transfer_lots where id = $1 limit 1 for update", [transferLotId]);
+      const lot = lotResult.rows[0] && transferLotFromRow(lotResult.rows[0]);
+      if (lot?.status === "synced") throw new Error(UNDO_SYNCED_REFUSAL);
+      const result = await client.query(
+        "update transfer_items set quantidade_conferida = greatest(quantidade_conferida - 1, 0) where id = $1 and transfer_lot_id = $2 returning *",
+        [itemId, transferLotId]
+      );
+      if (!result.rows.length) {
+        await client.query("rollback");
+        return null;
+      }
+      const changedItem = transferItemFromRow(result.rows[0]);
+      const undoneUnit = await client.query(
+        `delete from wms_units where id = (
+           select id from wms_units where transfer_item_id = $1 and status = 'stored' order by created_at desc limit 1
+         ) returning *`,
+        [itemId]
+      );
+      if (undoneUnit.rows[0]) {
+        const unit = wmsUnitFromRow(undoneUnit.rows[0]);
+        await insertWmsMovementRows(client, [buildWmsMovement({ userId: unit.userId, unit, type: "estorno_entrada", fromLocation: unit.location, reason: "Bipagem desfeita na entrada" })]);
+      }
+      if (Number(changedItem.quantidade || 0) === 0 && Number(changedItem.quantidadeConferida || 0) === 0) {
+        await client.query("delete from transfer_items where id = $1 and transfer_lot_id = $2", [itemId, transferLotId]);
+      }
+      if (lot) {
+        const itemsResult = await client.query("select * from transfer_items where transfer_lot_id = $1", [transferLotId]);
+        updateTransferLotReceivingStatus(lot, itemsResult.rows.map(transferItemFromRow));
+        await client.query("update transfer_lots set status = $2 where id = $1 and status not in ('synced', 'bagged')", [transferLotId, lot.status]);
+      }
+      await client.query("commit");
+    } catch (error) {
+      await client.query("rollback");
+      throw error;
+    } finally {
+      client.release();
     }
     return getPublicTransferLotDetail(transferLotId);
   }
 
   const db = await readDb();
+  if ((db.transferLots || []).find((candidate) => candidate.id === transferLotId)?.status === "synced") throw new Error(UNDO_SYNCED_REFUSAL);
   const item = (db.transferItems || []).find((candidate) => candidate.id === itemId && candidate.transferLotId === transferLotId);
   if (!item) return null;
   item.quantidadeConferida = Math.max(0, Number(item.quantidadeConferida || 0) - 1);
@@ -5373,10 +5722,11 @@ export async function decrementTransferLotItem({ userId, transferLotId, itemId }
   if (lot.status === "synced") throw new Error("Este lote ja foi enviado ao Bling.");
   const item = (db.transferItems || []).find((candidate) => candidate.id === itemId && candidate.transferLotId === lot.id);
   if (!item) throw notFound("Item nao encontrado no lote.");
+  if (lot.bagDestination && item.triageItemId) throw new Error("Para tirar o laudo da bag, exclua o item.");
   item.quantidade -= 1;
   if (item.quantidade <= 0) db.transferItems = db.transferItems.filter((candidate) => candidate.id !== item.id);
   await writeDb(db);
-  return { lot: summarizeTransferLot(lot, db.transferItems || []) };
+  return { lot: summarizeTransferLot(lot, db.transferItems || [], [], await bagSettingsFor(userId, [lot])) };
 }
 
 export async function deleteTransferLotItem({ userId, transferLotId, itemId }) {
@@ -5390,9 +5740,46 @@ export async function deleteTransferLotItem({ userId, transferLotId, itemId }) {
   const item = (db.transferItems || []).find((candidate) => candidate.id === itemId && candidate.transferLotId === lot.id);
   if (!item) throw notFound("Item nao encontrado no lote.");
   const deletedItem = { ...item };
+  let removedLaudo = null;
+  if (lot.bagDestination && item.triageItemId) {
+    const restoredId = restoreBaggedTriageTransferJson(db, lot, item.triageItemId);
+    removedLaudo = { code: (db.triageItems || []).find((candidate) => candidate.id === item.triageItemId)?.code || "", triageTransferLotId: restoredId };
+  }
   db.transferItems = (db.transferItems || []).filter((candidate) => candidate.id !== item.id);
   await writeDb(db);
-  return { item: deletedItem, lot: summarizeTransferLot(lot, db.transferItems || []) };
+  return { item: deletedItem, lot: summarizeTransferLot(lot, db.transferItems || [], [], await bagSettingsFor(userId, [lot])), ...(removedLaudo ? { removedLaudo } : {}) };
+}
+
+// Devolve o agrupamento automatico da triagem a "waiting_store" so se ele esta na bag informada.
+function restoreBaggedTriageTransferJson(db, bag, triageItemId) {
+  const triageTransfer = (db.transferLots || []).find(
+    (candidate) => candidate.userId === bag.userId && candidate.source === "triage" && candidate.triageItemId === triageItemId &&
+      candidate.status === "bagged" && candidate.baggedIntoTransferLotId === bag.id
+  );
+  if (!triageTransfer) return "";
+  triageTransfer.status = "waiting_store";
+  triageTransfer.baggedIntoTransferLotId = "";
+  return triageTransfer.id;
+}
+
+export async function deleteBag({ userId, transferLotId }) {
+  await ensureStore();
+  if (hasPostgres()) return deleteBagPg({ userId, transferLotId });
+
+  const db = await readDb();
+  const lot = (db.transferLots || []).find((item) => item.id === transferLotId && item.userId === userId);
+  if (!lot) throw notFound("Lote de transferencia nao encontrado.");
+  if (!lot.bagDestination) throw new Error("Este agrupamento nao e uma bag.");
+  if (lot.status !== "open") throw new Error("So e possivel excluir a bag enquanto ela esta aberta.");
+  const restoredTriageTransferLotIds = [];
+  for (const item of (db.transferItems || []).filter((candidate) => candidate.transferLotId === lot.id && candidate.triageItemId)) {
+    const restoredId = restoreBaggedTriageTransferJson(db, lot, item.triageItemId);
+    if (restoredId) restoredTriageTransferLotIds.push(restoredId);
+  }
+  db.transferItems = (db.transferItems || []).filter((candidate) => candidate.transferLotId !== lot.id);
+  db.transferLots = db.transferLots.filter((candidate) => candidate.id !== lot.id);
+  await writeDb(db);
+  return { restoredTriageTransferLotIds };
 }
 
 export async function deleteLotRzItem({ userId, lotId, codigoRz, itemId }) {
@@ -5434,6 +5821,15 @@ export async function confirmPublicTransferLotTotal({ transferLotId, receivedTot
   if (!lot) throw notFound("Remessa de transferencia nao encontrada.");
   if (lot.status === "open") throw new Error("A remessa ainda nao foi liberada pelo CD.");
   if (lot.status === "synced") throw new Error("Esta transferencia ja foi enviada ao Bling.");
+  bagRefusalForBaggedLotJson(db, lot);
+  await assertBagReceivable(lot);
+  const previous = lot.bagDestination ? bagTotalPreviousState(lot) : null;
+  if (lot.bagDestination) {
+    // bag: so o total certo fecha, e cada peca fica conferida (o que vai ao Bling e o que volta e o mesmo)
+    const bagItems = (db.transferItems || []).filter((item) => item.transferLotId === lot.id);
+    assertBagTotalConfirmable(bagItems, quantity);
+    for (const item of bagItems) item.quantidadeConferida = Number(item.quantidade || 0);
+  }
 
   applyTransferLotTotalConfirmation(lot, db.transferItems || [], db.transferDivergenceReports || [], {
     receivedTotal: quantity,
@@ -5442,8 +5838,71 @@ export async function confirmPublicTransferLotTotal({ transferLotId, receivedTot
   await writeDb(db);
   return {
     status: transferLotTotalConfirmationStatus(lot, db.transferItems || []),
-    lot: summarizeTransferLot(lot, db.transferItems || [], db.transferDivergenceReports || [])
+    lot: summarizeTransferLot(lot, db.transferItems || [], db.transferDivergenceReports || [], await bagSettingsFor(lot.userId, [lot])),
+    ...(previous ? { bagUndo: { previous, confirmedAt: lot.receivedAt } } : {})
   };
+}
+
+// Estado da bag antes do "Confirmar total", para desfazer se o envio nao entrar na fila.
+function bagTotalPreviousState(lot) {
+  return {
+    status: lot.status,
+    receivedTotal: lot.receivedTotal ?? null,
+    receivedAt: lot.receivedAt || null,
+    receivedByName: lot.receivedByName || ""
+  };
+}
+
+// Desfaz o "Confirmar total" de uma bag cujo envio nao entrou na fila: nada foi ao Bling, entao as pecas voltam
+// a nao conferidas e a bag ao estado anterior. So desfaz a propria confirmacao (received_at igual) de bag nao enviada.
+export async function undoBagTotalConfirmation({ transferLotId, previous, confirmedAt }) {
+  await ensureStore();
+  if (!previous || !confirmedAt) throw new Error("Confirmacao da bag sem estado anterior para desfazer.");
+  if (hasPostgres()) {
+    const client = await getPgPool().connect();
+    try {
+      await client.query("begin");
+      await client.query("select id from transfer_lots where id = $1 limit 1 for update", [transferLotId]);
+      const reverted = await client.query(
+        `update transfer_lots set status = $2, received_total = $3, received_at = $4, received_by_name = $5
+         where id = $1 and bag_destination <> '' and status <> 'synced' and received_at = $6::timestamptz
+         returning id`,
+        [transferLotId, previous.status, previous.receivedTotal, previous.receivedAt, previous.receivedByName || "", confirmedAt]
+      );
+      if (!reverted.rows.length) throw new Error("A confirmacao desta bag mudou e nao pode ser desfeita.");
+      await client.query("update transfer_items set quantidade_conferida = 0 where transfer_lot_id = $1", [transferLotId]);
+      // o enfileiramento pode ter gravado o job antes de falhar (resposta perdida): tira o job junto, senao ele
+      // moveria pecas ja nao conferidas. Filtra pelo transferLotId do payload (bag de 1 peca usa a chave do item).
+      await client.query(
+        "delete from bling_sync_jobs where type = 'stock_transfer' and status in ('pending', 'failed') and payload->>'transferLotId' = $1",
+        [transferLotId]
+      );
+      await client.query("commit");
+    } catch (error) {
+      await client.query("rollback");
+      throw error;
+    } finally {
+      client.release();
+    }
+    return { ok: true };
+  }
+
+  const db = await readDb();
+  const lot = (db.transferLots || []).find((item) => item.id === transferLotId);
+  if (!lot?.bagDestination || lot.status === "synced" || lot.receivedAt !== confirmedAt) {
+    throw new Error("A confirmacao desta bag mudou e nao pode ser desfeita.");
+  }
+  lot.status = previous.status;
+  lot.receivedTotal = previous.receivedTotal;
+  lot.receivedAt = previous.receivedAt;
+  lot.receivedByName = previous.receivedByName || "";
+  for (const item of (db.transferItems || []).filter((candidate) => candidate.transferLotId === lot.id)) item.quantidadeConferida = 0;
+  // mesmo motivo do Pg: job gravado antes da falha sai na mesma escrita
+  db.blingSyncJobs = (db.blingSyncJobs || []).filter((job) => !(
+    job.type === "stock_transfer" && ["pending", "failed"].includes(job.status) && job.payload?.transferLotId === transferLotId
+  ));
+  await writeDb(db);
+  return { ok: true };
 }
 
 export async function deleteLotProductRegistration({ userId, lotId, productId }) {
@@ -5515,18 +5974,118 @@ export async function markTransferLotSynced(userId, transferLotId) {
   await ensureStore();
   const syncedAt = new Date().toISOString();
   if (hasPostgres()) {
-    const result = await query("update transfer_lots set status = 'synced', synced_at = $3 where id = $1 and user_id = $2 returning *", [transferLotId, userId, syncedAt]);
-    if (!result.rows.length) throw notFound("Lote de transferencia nao encontrado.");
-    return { ok: true, syncedAt };
+    const client = await getPgPool().connect();
+    const restoredTriageTransferLotIds = [];
+    try {
+      await client.query("begin");
+      // ordem de locks: bag -> laudo -> agrupamento automatico
+      const current = await client.query("select * from transfer_lots where id = $1 and user_id = $2 limit 1 for update", [transferLotId, userId]);
+      const lot = current.rows[0] ? transferLotFromRow(current.rows[0]) : null;
+      if (lot) await bagRefusalForBaggedLotPg(client, lot);
+      const result = await client.query(
+        "update transfer_lots set status = 'synced', synced_at = $3 where id = $1 and user_id = $2 and status <> 'bagged' returning *",
+        [transferLotId, userId, syncedAt]
+      );
+      if (!result.rows.length) throw notFound("Lote de transferencia nao encontrado.");
+      if (lot.bagDestination) {
+        // mesma regra de transferItemsForBling: sem peca conferida foi tudo; com alguma, so o conferido
+        const itemsResult = await client.query("select * from transfer_items where transfer_lot_id = $1", [lot.id]);
+        for (const triageItemId of bagTriageItemIdsNotSentToBling(itemsResult.rows.map(transferItemFromRow))) {
+          await client.query("select id from triage_items where id = $1 for update", [triageItemId]);
+          const restoredId = await restoreBaggedTriageTransferPg(client, { userId, bagId: lot.id, triageItemId });
+          if (restoredId) restoredTriageTransferLotIds.push(restoredId);
+        }
+      }
+      await client.query("commit");
+    } catch (error) {
+      await client.query("rollback");
+      throw error;
+    } finally {
+      client.release();
+    }
+    return { ok: true, syncedAt, restoredTriageTransferLotIds };
   }
 
   const db = await readDb();
   const lot = (db.transferLots || []).find((item) => item.id === transferLotId && item.userId === userId);
   if (!lot) throw notFound("Lote de transferencia nao encontrado.");
+  bagRefusalForBaggedLotJson(db, lot);
   lot.status = "synced";
   lot.syncedAt = syncedAt;
+  const restoredTriageTransferLotIds = [];
+  if (lot.bagDestination) {
+    // mesma regra de transferItemsForBling: sem peca conferida foi tudo; com alguma, so o conferido
+    const lotItems = (db.transferItems || []).filter((candidate) => candidate.transferLotId === lot.id);
+    for (const triageItemId of bagTriageItemIdsNotSentToBling(lotItems)) {
+      const restoredId = restoreBaggedTriageTransferJson(db, lot, triageItemId);
+      if (restoredId) restoredTriageTransferLotIds.push(restoredId);
+    }
+  }
   await writeDb(db);
-  return { ok: true, syncedAt };
+  return { ok: true, syncedAt, restoredTriageTransferLotIds };
+}
+
+const BAG_CLOSE_MISSING_REFUSAL = "So bag recebida no destino pode ser fechada com faltantes.";
+const BAG_ALREADY_SENT_REFUSAL = "Esta bag ja foi enviada.";
+
+function assertBagClosableWithMissing(lot, settings) {
+  if (!lot) throw notFound("Lote de transferencia nao encontrado.");
+  if (!lot.bagDestination || isExitBag(lot, settings)) throw new Error(BAG_CLOSE_MISSING_REFUSAL);
+  if (lot.status === "synced") throw new Error(BAG_ALREADY_SENT_REFUSAL);
+  if (lot.status === "open") throw new Error(BAG_CLOSE_OPEN_REFUSAL);
+  // conferida pelo total: fecha so pela fila do Bling (com job pendente ou sem job, fechar aqui faria a peca sumir)
+  if (lot.receivedTotal !== null && lot.receivedTotal !== undefined) throw new Error(BAG_CLOSE_TOTAL_REFUSAL);
+}
+
+// Fecha a bag sem chamar o Bling: o que foi conferido ja foi movido (bipagem), o resto volta ao agrupamento do laudo.
+export async function closeBagWithMissing({ userId, transferLotId }) {
+  await ensureStore();
+  const syncedAt = new Date().toISOString();
+  const restoredTriageTransferLotIds = [];
+  if (hasPostgres()) {
+    const client = await getPgPool().connect();
+    let lot;
+    try {
+      await client.query("begin");
+      // ordem de locks: bag -> laudo -> agrupamento automatico
+      const current = await client.query("select * from transfer_lots where id = $1 and user_id = $2 limit 1 for update", [transferLotId, userId]);
+      const before = current.rows[0] ? transferLotFromRow(current.rows[0]) : null;
+      assertBagClosableWithMissing(before, before?.bagDestination && !before.dispatchedAt ? await getUserTriageTransferSettings(userId) : null);
+      const result = await client.query(
+        "update transfer_lots set status = 'synced', synced_at = $3 where id = $1 and user_id = $2 and status not in ('synced', 'open') and received_total is null returning *",
+        [transferLotId, userId, syncedAt]
+      );
+      if (!result.rows.length) throw new Error(BAG_ALREADY_SENT_REFUSAL);
+      lot = transferLotFromRow(result.rows[0]);
+      const itemsResult = await client.query("select * from transfer_items where transfer_lot_id = $1", [lot.id]);
+      const ids = bagTriageItemIdsNotSentToBling(itemsResult.rows.map(transferItemFromRow), { requireReceived: true }).sort();
+      for (const triageItemId of ids) {
+        await client.query("select id from triage_items where id = $1 for update", [triageItemId]);
+        const restoredId = await restoreBaggedTriageTransferPg(client, { userId, bagId: lot.id, triageItemId });
+        if (restoredId) restoredTriageTransferLotIds.push(restoredId);
+      }
+      await client.query("commit");
+    } catch (error) {
+      await client.query("rollback");
+      throw error;
+    } finally {
+      client.release();
+    }
+    return { lot, restoredTriageTransferLotIds };
+  }
+
+  const db = await readDb();
+  const lot = (db.transferLots || []).find((item) => item.id === transferLotId && item.userId === userId);
+  assertBagClosableWithMissing(lot, lot?.bagDestination && !lot.dispatchedAt ? await getUserTriageTransferSettings(userId) : null);
+  lot.status = "synced";
+  lot.syncedAt = syncedAt;
+  const lotItems = (db.transferItems || []).filter((candidate) => candidate.transferLotId === lot.id);
+  for (const triageItemId of bagTriageItemIdsNotSentToBling(lotItems, { requireReceived: true })) {
+    const restoredId = restoreBaggedTriageTransferJson(db, lot, triageItemId);
+    if (restoredId) restoredTriageTransferLotIds.push(restoredId);
+  }
+  await writeDb(db);
+  return { lot: { ...lot }, restoredTriageTransferLotIds };
 }
 
 export async function scanLotRz({ userId, lotId, codigoRz, codigoMl }) {
@@ -6853,6 +7412,12 @@ async function ensurePgStore() {
     alter table transfer_lots add column if not exists triage_destination text not null default '';
     alter table transfer_lots add column if not exists wms_enabled boolean not null default false;
     alter table transfer_lots add column if not exists wms_prefix text not null default '';
+    alter table transfer_lots add column if not exists bag_destination text not null default '';
+    alter table transfer_lots add column if not exists bagged_into_transfer_lot_id text not null default '';
+    alter table transfer_lots add column if not exists dispatch_auction text not null default '';
+    alter table transfer_lots add column if not exists dispatch_carrier text not null default '';
+    alter table transfer_lots add column if not exists dispatched_at timestamptz;
+    alter table transfer_lots add column if not exists dispatched_by_user_id text;
     update catalog_requests set created_by_user_id = user_id where created_by_user_id is null or created_by_user_id = '';
     update catalog_rejected_requests set created_by_user_id = user_id where created_by_user_id is null or created_by_user_id = '';
 
@@ -7183,6 +7748,9 @@ async function readPgDb() {
 }
 
 async function writePgDb(db) {
+  await ensureTransferLotTriageColumnsPg(); // DDL fora da transacao
+  await ensureTransferItemWmsColumnsPg();
+  await ensureWmsExpeditionTablesPg();
   const client = await getPgPool().connect();
   try {
     await client.query("begin");
@@ -7592,11 +8160,13 @@ async function insertBlingSyncJobRows(client, jobs = []) {
 
 async function insertTransferLotRows(client, lots = []) {
   const target = client || { query };
-  if (hasPostgres()) await ensureTransferLotTriageColumnsPg(target);
+  // com client (transacao aberta) nao roda DDL: ALTER pegaria AccessExclusive e causaria deadlock;
+  // as colunas ja existem pelo ensureStore e pelo helper memoizado chamado fora da transacao
+  if (hasPostgres() && !client) await ensureTransferLotTriageColumnsPg();
   await insertRows(
     target,
     "transfer_lots",
-    ["id", "user_id", "name", "descricao", "deposito_origem", "deposito_destino", "grouping_type", "status", "created_by_user_id", "created_at", "synced_at", "received_total", "received_at", "received_by_name", "source", "triage_item_id", "diagnosis_condition", "triage_destination", "wms_enabled", "wms_prefix"],
+    ["id", "user_id", "name", "descricao", "deposito_origem", "deposito_destino", "grouping_type", "status", "created_by_user_id", "created_at", "synced_at", "received_total", "received_at", "received_by_name", "source", "triage_item_id", "diagnosis_condition", "triage_destination", "wms_enabled", "wms_prefix", "bag_destination", "bagged_into_transfer_lot_id", "dispatch_auction", "dispatch_carrier", "dispatched_at", "dispatched_by_user_id"],
     lots.map((lot) => [
       lot.id,
       lot.userId,
@@ -7617,13 +8187,32 @@ async function insertTransferLotRows(client, lots = []) {
       lot.diagnosisCondition || "",
       lot.triageDestination || "",
       Boolean(lot.wmsEnabled),
-      lot.wmsPrefix || ""
+      lot.wmsPrefix || "",
+      lot.bagDestination || "",
+      lot.baggedIntoTransferLotId || "",
+      lot.dispatchAuction || "",
+      lot.dispatchCarrier || "",
+      lot.dispatchedAt || null,
+      lot.dispatchedByUserId || null
     ])
   );
 }
 
-async function ensureTransferLotTriageColumnsPg(target = { query }) {
-  await target.query(`
+// Uma vez por processo, sempre pelo pool (fora de transacao), como ensureTransferItemWmsColumnsPg.
+let transferLotTriageColumnsReady = null;
+
+function ensureTransferLotTriageColumnsPg() {
+  if (!transferLotTriageColumnsReady) {
+    transferLotTriageColumnsReady = addTransferLotTriageColumnsPg().catch((error) => {
+      transferLotTriageColumnsReady = null;
+      throw error;
+    });
+  }
+  return transferLotTriageColumnsReady;
+}
+
+async function addTransferLotTriageColumnsPg() {
+  await query(`
     alter table transfer_lots add column if not exists source text not null default 'manual';
     alter table transfer_lots add column if not exists grouping_type text not null default 'transferencia';
     alter table transfer_lots add column if not exists triage_item_id text;
@@ -7631,6 +8220,12 @@ async function ensureTransferLotTriageColumnsPg(target = { query }) {
     alter table transfer_lots add column if not exists triage_destination text not null default '';
     alter table transfer_lots add column if not exists wms_enabled boolean not null default false;
     alter table transfer_lots add column if not exists wms_prefix text not null default '';
+    alter table transfer_lots add column if not exists bag_destination text not null default '';
+    alter table transfer_lots add column if not exists bagged_into_transfer_lot_id text not null default '';
+    alter table transfer_lots add column if not exists dispatch_auction text not null default '';
+    alter table transfer_lots add column if not exists dispatch_carrier text not null default '';
+    alter table transfer_lots add column if not exists dispatched_at timestamptz;
+    alter table transfer_lots add column if not exists dispatched_by_user_id text;
   `);
 }
 
@@ -7651,7 +8246,8 @@ async function ensureUserPriceViewColumnsPg(target = { query }) {
 
 async function insertTransferItemRows(client, items = []) {
   const target = client || { query };
-  if (hasPostgres()) await ensureTransferItemWmsColumnsPg(target);
+  // com client (transacao aberta) nao roda DDL: o chamador garante as colunas pelo pool antes do begin
+  if (hasPostgres() && !client) await ensureTransferItemWmsColumnsPg();
   await insertRows(
     target,
     "transfer_items",
@@ -7746,7 +8342,8 @@ async function insertTransferDivergenceReportRows(client, reports = []) {
 
 async function insertWmsExpeditionOrderRows(client, orders = []) {
   const target = client || { query };
-  await ensureWmsExpeditionTablesPg(target);
+  // com client (transacao aberta) nao roda DDL: o chamador garante as tabelas pelo pool antes do begin
+  if (!client) await ensureWmsExpeditionTablesPg();
   await insertRows(
     target,
     "wms_expedition_orders",
@@ -7767,7 +8364,8 @@ async function insertWmsExpeditionOrderRows(client, orders = []) {
 
 async function insertWmsExpeditionItemRows(client, items = []) {
   const target = client || { query };
-  await ensureWmsExpeditionTablesPg(target);
+  // com client (transacao aberta) nao roda DDL: o chamador garante as tabelas pelo pool antes do begin
+  if (!client) await ensureWmsExpeditionTablesPg();
   await insertRows(
     target,
     "wms_expedition_items",
@@ -7788,7 +8386,8 @@ async function insertWmsExpeditionItemRows(client, items = []) {
 
 async function insertWmsExpeditionReservationRows(client, reservations = []) {
   const target = client || { query };
-  await ensureWmsExpeditionTablesPg(target);
+  // com client (transacao aberta) nao roda DDL: o chamador garante as tabelas pelo pool antes do begin
+  if (!client) await ensureWmsExpeditionTablesPg();
   await insertRows(
     target,
     "wms_expedition_reservations",
@@ -7813,7 +8412,8 @@ async function insertWmsExpeditionReservationRows(client, reservations = []) {
 
 async function insertWmsExpeditionPickRows(client, picks = []) {
   const target = client || { query };
-  await ensureWmsExpeditionTablesPg(target);
+  // com client (transacao aberta) nao roda DDL: o chamador garante as tabelas pelo pool antes do begin
+  if (!client) await ensureWmsExpeditionTablesPg();
   await insertRows(
     target,
     "wms_expedition_picks",
@@ -7830,9 +8430,20 @@ async function insertWmsExpeditionPickRows(client, picks = []) {
   );
 }
 
-async function ensureWmsExpeditionTablesPg(target = { query }) {
-  if (!hasPostgres()) return;
-  await target.query(`
+// Uma vez por processo, sempre pelo pool (fora de transacao), como ensureTransferItemWmsColumnsPg.
+function ensureWmsExpeditionTablesPg() {
+  if (!hasPostgres()) return Promise.resolve();
+  if (!wmsExpeditionTablesReady) {
+    wmsExpeditionTablesReady = createWmsExpeditionTablesPg().catch((error) => {
+      wmsExpeditionTablesReady = null;
+      throw error;
+    });
+  }
+  return wmsExpeditionTablesReady;
+}
+
+async function createWmsExpeditionTablesPg() {
+  await query(`
     create table if not exists wms_expedition_orders (
       id text primary key,
       user_id text not null references users(id) on delete cascade,
@@ -7882,7 +8493,7 @@ async function ensureWmsExpeditionTablesPg(target = { query }) {
       created_at timestamptz not null default now()
     );
   `);
-  await ensureWmsUnitTablesPg(target);
+  await ensureWmsUnitTablesPg();
 }
 
 async function insertOperatorActivityRows(client, activities = []) {
@@ -8853,7 +9464,75 @@ async function addDiverseLotItemPg({ userId, createdByUserId = userId, operatorU
   return { ...result, lot: await getUserLotDetail(userId, lotId) };
 }
 
+// Bipagem na bag: uma transacao so, sem DDL dentro dela (DDL pegaria AccessExclusive e causaria deadlock).
+async function scanLaudoIntoBagTransactionPg({ userId, transferLotId, code }) {
+  const bagSettings = normalizeTriageTransferSettings(await getUserTriageTransferSettings(userId));
+  await ensureTransferItemWmsColumnsPg(); // DDL fora da transacao
+  const client = await getPgPool().connect();
+  let result;
+  try {
+    await client.query("begin");
+    const lotResult = await client.query("select * from transfer_lots where id = $1 and user_id = $2 limit 1 for update", [transferLotId, userId]);
+    const lot = lotResult.rows[0] && transferLotFromRow(lotResult.rows[0]);
+    if (!lot) throw notFound("Lote de transferencia nao encontrado.");
+    if (lot.status === "synced") throw new Error("Este lote ja foi enviado ao Bling.");
+    result = await scanLaudoIntoBagPg(client, { userId, lot, code, bagSettings });
+    await client.query("commit");
+  } catch (error) {
+    await client.query("rollback");
+    throw error;
+  } finally {
+    client.release();
+  }
+  return { ...result, lot: await getTransferLotDetail(userId, transferLotId) };
+}
+
+const BAG_RELEASED_SCAN_REFUSAL = "Esta bag ja foi liberada.";
+
+async function scanLaudoIntoBagPg(client, { userId, lot, code, bagSettings }) {
+  // lot ja vem travado (for update) pelo chamador
+  if (lot.status !== "open") throw new Error(BAG_RELEASED_SCAN_REFUSAL);
+  const candidates = triageCodeCandidates(code);
+  const itemResult = candidates.length
+    ? await client.query("select * from triage_items where user_id = $1 and upper(code) = any($2::text[]) order by created_at desc limit 1", [userId, candidates])
+    : { rows: [] };
+  if (!itemResult.rows[0]) throw new Error(BAG_SCAN_LAUDO_ONLY_MESSAGE);
+  // rele o laudo ja travado: o diagnostico lido antes do lock pode ter mudado (rediagnostico concorrente)
+  const lockedItem = await client.query("select * from triage_items where id = $1 for update", [itemResult.rows[0].id]);
+  if (!lockedItem.rows[0]) throw new Error(BAG_SCAN_LAUDO_ONLY_MESSAGE);
+  const triageItem = triageItemFromRow(lockedItem.rows[0]);
+  const triageResult = await client.query(
+    "select * from transfer_lots where user_id = $1 and source = 'triage' and triage_item_id = $2 order by created_at desc limit 1 for update",
+    [userId, triageItem.id]
+  );
+  const triageTransfer = triageResult.rows[0] ? transferLotFromRow(triageResult.rows[0]) : null;
+  const factsResult = await client.query(
+    `select tl.id, tl.name, tl.bag_destination, tl.grouping_type, tl.status
+     from transfer_items ti
+     join transfer_lots tl on tl.id = ti.transfer_lot_id
+     where ti.triage_item_id = $1 and tl.user_id = $2`,
+    [triageItem.id, userId]
+  );
+  const lotFacts = factsResult.rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    bagDestination: row.bag_destination || "",
+    type: normalizeTransferLotType(row.grouping_type),
+    status: row.status
+  }));
+  const absorb = decideBagLaudoScan({ settings: bagSettings, triageItem, bag: lot, facts: bagScanFactsFromLots(lotFacts, lot, triageTransfer) });
+  if (absorb) {
+    await client.query("update transfer_lots set status = 'bagged', bagged_into_transfer_lot_id = $2 where id = $1", [absorb.id, lot.id]);
+  }
+  const triageProduct = transferProductFromTriageItem(triageItem);
+  await insertTransferItemRows(client, [buildTransferItem(lot.id, triageProduct)]);
+  return { status: "added", product: triageProduct, baggedTriageTransferLotId: absorb ? absorb.id : "" };
+}
+
 async function scanTransferLotPg({ userId, transferLotId, code, externalProduct = null }) {
+  const peek = await query("select bag_destination from transfer_lots where id = $1 and user_id = $2 limit 1", [transferLotId, userId]);
+  if (peek.rows[0]?.bag_destination) return scanLaudoIntoBagTransactionPg({ userId, transferLotId, code });
+  await ensureTransferItemWmsColumnsPg(); // DDL fora da transacao
   const client = await getPgPool().connect();
   let result;
   try {
@@ -8863,7 +9542,6 @@ async function scanTransferLotPg({ userId, transferLotId, code, externalProduct 
     if (!lot) throw notFound("Lote de transferencia nao encontrado.");
     if (lot.status === "synced") throw new Error("Este lote ja foi enviado ao Bling.");
 
-    await ensureTransferItemWmsColumnsPg(client);
     const product = isAuctionGrouping(lot)
       ? await findPgAuctionGroupingTriageProduct(client, userId, code, lot.id) || await findPgTransferProduct(client, userId, code) || externalProduct
       : await findPgTransferProduct(client, userId, code) || externalProduct;
@@ -8907,11 +9585,12 @@ async function scanTransferLotPg({ userId, transferLotId, code, externalProduct 
 }
 
 async function receiveTransferLotScanPg({ userId, transferLotId, code, wmsLocation = "" }) {
+  await ensureTransferItemWmsColumnsPg(); // DDL fora da transacao
+  await ensureWmsExpeditionTablesPg(); // unidade WMS do recebimento grava dentro da transacao
   const client = await getPgPool().connect();
   let result;
   try {
     await client.query("begin");
-    await ensureTransferItemWmsColumnsPg(client);
     const lotResult = userId
       ? await client.query("select * from transfer_lots where id = $1 and user_id = $2 limit 1 for update", [transferLotId, userId])
       : await client.query("select * from transfer_lots where id = $1 limit 1 for update", [transferLotId]);
@@ -8919,6 +9598,8 @@ async function receiveTransferLotScanPg({ userId, transferLotId, code, wmsLocati
     if (!lot) throw notFound("Remessa de transferencia nao encontrada.");
     if (lot.status === "synced") throw new Error("Esta transferencia ja foi enviada ao Bling.");
     if (lot.status === "open") throw new Error("A remessa ainda nao foi liberada pelo CD.");
+    await bagRefusalForBaggedLotPg(client, lot);
+    await assertBagReceivable(lot);
 
     const itemResult = await client.query(
       `select ti.*, coalesce(nullif(ti.triage_code, ''), tri.code, '') as triage_code
@@ -8975,16 +9656,29 @@ async function confirmTransferLotTotalPg({ transferLotId, receivedTotal, reporte
     if (!lot) throw notFound("Remessa de transferencia nao encontrada.");
     if (lot.status === "synced") throw new Error("Esta transferencia ja foi enviada ao Bling.");
     if (lot.status === "open") throw new Error("A remessa ainda nao foi liberada pelo CD.");
+    await bagRefusalForBaggedLotPg(client, lot);
+    await assertBagReceivable(lot);
 
     const itemsResult = await client.query("select * from transfer_items where transfer_lot_id = $1", [lot.id]);
+    let lotItems = itemsResult.rows.map(transferItemFromRow);
+    const previous = lot.bagDestination ? bagTotalPreviousState(lot) : null;
+    if (lot.bagDestination) {
+      // bag: recusa antes de qualquer escrita; total certo marca cada peca conferida na mesma transacao
+      assertBagTotalConfirmable(lotItems, receivedTotal);
+      await client.query("update transfer_items set quantidade_conferida = quantidade where transfer_lot_id = $1", [lot.id]);
+      lotItems = lotItems.map((item) => ({ ...item, quantidadeConferida: Number(item.quantidade || 0) }));
+    }
     const reports = [];
-    applyTransferLotTotalConfirmation(lot, itemsResult.rows.map(transferItemFromRow), reports, { receivedTotal, reporterName });
+    applyTransferLotTotalConfirmation(lot, lotItems, reports, { receivedTotal, reporterName });
     await client.query(
       "update transfer_lots set status = $2, received_total = $3, received_at = $4, received_by_name = $5 where id = $1",
       [lot.id, lot.status, lot.receivedTotal, lot.receivedAt, lot.receivedByName]
     );
     if (reports.length) await insertTransferDivergenceReportRows(client, reports);
-    result = { status: transferLotTotalConfirmationStatus(lot, itemsResult.rows.map(transferItemFromRow)) };
+    result = {
+      status: transferLotTotalConfirmationStatus(lot, lotItems),
+      ...(previous ? { bagUndo: { previous, confirmedAt: lot.receivedAt } } : {})
+    };
     await client.query("commit");
   } catch (error) {
     await client.query("rollback");
@@ -8997,16 +9691,19 @@ async function confirmTransferLotTotalPg({ transferLotId, receivedTotal, reporte
 }
 
 async function forceReceiveTransferLotScanPg({ transferLotId, code, reason, wmsLocation = "" }) {
+  await ensureTransferItemWmsColumnsPg(); // DDL fora da transacao
+  await ensureWmsExpeditionTablesPg(); // unidade WMS do recebimento grava dentro da transacao
   const client = await getPgPool().connect();
   let result;
   try {
     await client.query("begin");
-    await ensureTransferItemWmsColumnsPg(client);
     const lotResult = await client.query("select * from transfer_lots where id = $1 limit 1 for update", [transferLotId]);
     const lot = lotResult.rows[0] && transferLotFromRow(lotResult.rows[0]);
     if (!lot) throw notFound("Remessa de transferencia nao encontrada.");
     if (lot.status === "synced") throw new Error("Esta transferencia ja foi enviada ao Bling.");
     if (lot.status === "open") throw new Error("A remessa ainda nao foi liberada pelo CD.");
+    await bagRefusalForBaggedLotPg(client, lot);
+    await assertBagReceivable(lot);
     const normalizedWmsLocation = await resolveTransferWmsLocation(lot, wmsLocation);
 
     const product = await findPgTransferProduct(client, lot.userId, code);
@@ -9067,6 +9764,8 @@ async function reportTransferLotDivergencePg({ userId = null, report }) {
       : await client.query("select * from transfer_lots where id = $1 limit 1 for update", [report.transferLotId]);
     const lot = lotResult.rows[0] && transferLotFromRow(lotResult.rows[0]);
     if (!lot) throw notFound("Remessa de transferencia nao encontrada.");
+    await bagRefusalForBaggedLotPg(client, lot);
+    await assertBagReceivable(lot);
     await insertTransferDivergenceReportRows(client, [report]);
     if (lot.status !== "synced") await client.query("update transfer_lots set status = 'divergent' where id = $1", [lot.id]);
     await client.query("commit");
@@ -9093,6 +9792,7 @@ async function decrementTransferLotItemPg({ userId, transferLotId, itemId }) {
     if (lot.status === "synced") throw new Error("Este lote ja foi enviado ao Bling.");
     const item = await client.query("select * from transfer_items where id = $1 and transfer_lot_id = $2 limit 1 for update", [itemId, lot.id]);
     if (!item.rows.length) throw notFound("Item nao encontrado no lote.");
+    if (lot.bagDestination && item.rows[0].triage_item_id) throw new Error("Para tirar o laudo da bag, exclua o item.");
     if (Number(item.rows[0].quantidade || 0) <= 1) await client.query("delete from transfer_items where id = $1", [itemId]);
     else await client.query("update transfer_items set quantidade = quantidade - 1 where id = $1", [itemId]);
     await client.query("commit");
@@ -9115,9 +9815,18 @@ async function deleteTransferLotItemPg({ userId, transferLotId, itemId }) {
     const lot = lotResult.rows[0] && transferLotFromRow(lotResult.rows[0]);
     if (!lot) throw notFound("Lote de transferencia nao encontrado.");
     if (lot.status !== "open") throw new Error("So e possivel excluir itens enquanto o CD esta montando a remessa.");
-    const item = await client.query("delete from transfer_items where id = $1 and transfer_lot_id = $2 returning *", [itemId, lot.id]);
+    const item = await client.query("select * from transfer_items where id = $1 and transfer_lot_id = $2 limit 1 for update", [itemId, lot.id]);
     if (!item.rows.length) throw notFound("Item nao encontrado no lote.");
-    result = { item: transferItemFromRow(item.rows[0]) };
+    const triageItemId = item.rows[0].triage_item_id || "";
+    let removedLaudo = null;
+    if (lot.bagDestination && triageItemId) {
+      // ordem de locks: bag -> laudo -> agrupamento automatico
+      const triageRow = await client.query("select code from triage_items where id = $1 for update", [triageItemId]);
+      const restoredId = await restoreBaggedTriageTransferPg(client, { userId, bagId: lot.id, triageItemId });
+      removedLaudo = { code: triageRow.rows[0]?.code || "", triageTransferLotId: restoredId };
+    }
+    await client.query("delete from transfer_items where id = $1 and transfer_lot_id = $2", [itemId, lot.id]);
+    result = { item: transferItemFromRow(item.rows[0]), ...(removedLaudo ? { removedLaudo } : {}) };
     await client.query("commit");
   } catch (error) {
     await client.query("rollback");
@@ -9127,6 +9836,44 @@ async function deleteTransferLotItemPg({ userId, transferLotId, itemId }) {
   }
 
   return { ...result, lot: await getTransferLotDetail(userId, transferLotId) };
+}
+
+async function restoreBaggedTriageTransferPg(client, { userId, bagId, triageItemId }) {
+  const result = await client.query(
+    `update transfer_lots set status = 'waiting_store', bagged_into_transfer_lot_id = ''
+     where user_id = $1 and source = 'triage' and triage_item_id = $2 and status = 'bagged' and bagged_into_transfer_lot_id = $3
+     returning id`,
+    [userId, triageItemId, bagId]
+  );
+  return result.rows[0]?.id || "";
+}
+
+async function deleteBagPg({ userId, transferLotId }) {
+  const client = await getPgPool().connect();
+  const restoredTriageTransferLotIds = [];
+  try {
+    await client.query("begin");
+    const lotResult = await client.query("select * from transfer_lots where id = $1 and user_id = $2 limit 1 for update", [transferLotId, userId]);
+    const lot = lotResult.rows[0] && transferLotFromRow(lotResult.rows[0]);
+    if (!lot) throw notFound("Lote de transferencia nao encontrado.");
+    if (!lot.bagDestination) throw new Error("Este agrupamento nao e uma bag.");
+    if (lot.status !== "open") throw new Error("So e possivel excluir a bag enquanto ela esta aberta.");
+    const items = await client.query("select distinct triage_item_id from transfer_items where transfer_lot_id = $1 and triage_item_id is not null order by triage_item_id", [lot.id]);
+    for (const row of items.rows) {
+      await client.query("select id from triage_items where id = $1 for update", [row.triage_item_id]);
+      const restoredId = await restoreBaggedTriageTransferPg(client, { userId, bagId: lot.id, triageItemId: row.triage_item_id });
+      if (restoredId) restoredTriageTransferLotIds.push(restoredId);
+    }
+    await client.query("delete from transfer_items where transfer_lot_id = $1", [lot.id]);
+    await client.query("delete from transfer_lots where id = $1 and user_id = $2", [lot.id, userId]);
+    await client.query("commit");
+  } catch (error) {
+    await client.query("rollback");
+    throw error;
+  } finally {
+    client.release();
+  }
+  return { restoredTriageTransferLotIds };
 }
 
 async function deleteLotRzItemPg({ userId, lotId, codigoRz, itemId }) {
@@ -9326,6 +10073,7 @@ async function findPgAuctionGroupingTriageProduct(client, userId, code, transfer
   if (!result.rows.length) return null;
   const item = triageItemFromRow(result.rows[0]);
   if (item.status !== "diagnosticado") throw new Error("Item de triagem ainda nao possui laudo salvo.");
+  await client.query("select id from triage_items where id = $1 for update", [item.id]);
   const existing = await client.query(
     `select tl.id
      from transfer_items ti
@@ -9338,6 +10086,15 @@ async function findPgAuctionGroupingTriageProduct(client, userId, code, transfer
     [item.id, transferLotId]
   );
   if (existing.rows.length) throw new Error("Esta etiqueta de triagem ja esta em outro agrupamento ativo.");
+  const inBag = await client.query(
+    `select tl.name
+     from transfer_items ti
+     join transfer_lots tl on tl.id = ti.transfer_lot_id
+     where ti.triage_item_id = $1 and tl.user_id = $2 and coalesce(tl.bag_destination, '') <> '' and tl.status <> 'synced'
+     limit 1`,
+    [item.id, userId]
+  );
+  if (inBag.rows.length) throw new Error(`Este laudo ja esta na bag ${inBag.rows[0].name}.`);
   return transferProductFromTriageItem(item);
 }
 
@@ -10248,11 +11005,14 @@ function getUserLotFromDb(db, userId, lotId) {
   return db.lots.find((lot) => lot.id === lotId && lot.userId === userId);
 }
 
-function summarizeTransferLots(lots, items, reports = []) {
-  return lots.map((lot) => summarizeTransferLot(lot, items, reports));
+function summarizeTransferLots(lots, items, reports = [], bagSettings = null) {
+  return lots.map((lot) => summarizeTransferLot(lot, items, reports, bagSettings));
 }
 
-function summarizeTransferLot(lot, items, reports = []) {
+// bagSettings (triagem do dono) so e passado por quem monta bags; sem ele bagLabel fica vazio.
+function summarizeTransferLot(lot, items, reports = [], bagSettings = null) {
+  const bagCode = String(lot.bagDestination || "").trim();
+  const bagInfo = bagCode ? (bagSettings?.destinations || []).find((destination) => destination.code === bagCode) : null;
   const lotItems = (items || []).filter((item) => item.transferLotId === lot.id);
   const lotReports = (reports || []).filter((report) => report.transferLotId === lot.id);
   const totalQty = lotItems.reduce((sum, item) => sum + Number(item.quantidade || 0), 0);
@@ -10262,6 +11022,14 @@ function summarizeTransferLot(lot, items, reports = []) {
   return {
     ...lot,
     type: normalizeTransferLotType(lot.type || lot.groupingType),
+    bagDestination: bagCode,
+    baggedIntoTransferLotId: lot.baggedIntoTransferLotId || "",
+    dispatchAuction: lot.dispatchAuction || "",
+    dispatchCarrier: lot.dispatchCarrier || "",
+    dispatchedAt: lot.dispatchedAt || null,
+    dispatchedByUserId: lot.dispatchedByUserId || null,
+    bagLabel: bagInfo ? (bagInfo.label || bagInfo.code) : "",
+    bagExit: Boolean(bagInfo?.exit),
     totalSkus: lotItems.length,
     totalQty,
     totalPlanned: totalQty,
@@ -10493,8 +11261,8 @@ function addWmsUnitForReceivedItemJson(db, { lot, item, location, code }) {
   return unit;
 }
 
+// Roda dentro da transacao do recebimento: as tabelas WMS ja foram garantidas pelo pool antes do begin.
 async function addWmsUnitForReceivedItemPg(client, { lot, item, location, code, now }) {
-  await ensureWmsExpeditionTablesPg(client);
   const triageResult = item.triageItemId
     ? await client.query("select * from triage_items where id = $1 limit 1", [item.triageItemId])
     : { rows: [] };
@@ -10699,9 +11467,19 @@ function buildWmsRouteFromReservations(items, reservations, unitsById = new Map(
   return [...grouped.values()].sort((a, b) => compareWmsLocation(a.wmsLocation, b.wmsLocation) || String(a.sku || "").localeCompare(String(b.sku || "")));
 }
 
-async function ensureWmsUnitTablesPg(target = { query }) {
-  if (!hasPostgres() || wmsUnitTablesReady) return;
-  await target.query(`
+function ensureWmsUnitTablesPg() {
+  if (!hasPostgres()) return Promise.resolve();
+  if (!wmsUnitTablesReady) {
+    wmsUnitTablesReady = createWmsUnitTablesPg().catch((error) => {
+      wmsUnitTablesReady = null;
+      throw error;
+    });
+  }
+  return wmsUnitTablesReady;
+}
+
+async function createWmsUnitTablesPg() {
+  await query(`
     create table if not exists wms_units (
       id text primary key,
       user_id text not null references users(id) on delete cascade,
@@ -10749,7 +11527,6 @@ async function ensureWmsUnitTablesPg(target = { query }) {
     alter table wms_expedition_reservations add column if not exists triage_code text not null default '';
     alter table wms_expedition_picks add column if not exists unit_id text;
   `);
-  wmsUnitTablesReady = true;
 }
 
 async function insertWmsUnitRows(client, units = []) {
@@ -10866,7 +11643,7 @@ function findTransferItemForReceive(items, transferLotId, code, triageItems = []
 }
 
 function updateTransferLotReceivingStatus(lot, items) {
-  if (lot.status === "divergent") return;
+  if (lot.status === "divergent" || lot.status === "bagged") return;
   const lotItems = (items || []).filter((item) => item.transferLotId === lot.id);
   const hasItems = lotItems.length > 0;
   const hasOver = lotItems.some((item) => Number(item.quantidadeConferida || 0) > Number(item.quantidade || 0));
@@ -10894,6 +11671,87 @@ function findTransferProduct(db, userId, code) {
   return { ...product, sourceLotId: product.lotId, sourceLotName: sourceLot?.nomeArquivo || "" };
 }
 
+const BAG_SCAN_LAUDO_ONLY_MESSAGE = "Bipe o laudo da peca.";
+
+function findBagTriageItemJson(db, userId, code) {
+  const candidates = triageCodeCandidates(code);
+  const item = (db.triageItems || []).find((candidate) => (
+    candidate.userId === userId && candidates.includes(normalizeCode(candidate.code))
+  ));
+  if (!item) throw new Error(BAG_SCAN_LAUDO_ONLY_MESSAGE);
+  return item;
+}
+
+// Lotes (com bag/agrupamento) que ja tem item deste laudo, no formato neutro usado pelas regras.
+function bagLotFactsJson(db, triageItem) {
+  const lotIds = new Set((db.transferItems || []).filter((item) => item.triageItemId === triageItem.id).map((item) => item.transferLotId));
+  return (db.transferLots || []).filter((candidate) => lotIds.has(candidate.id)).map((candidate) => ({
+    id: candidate.id,
+    name: candidate.name,
+    bagDestination: candidate.bagDestination || "",
+    type: normalizeTransferLotType(candidate.type || candidate.groupingType),
+    status: candidate.status
+  }));
+}
+
+function newestTriageTransferJson(db, userId, triageItem) {
+  return (db.transferLots || [])
+    .filter((candidate) => candidate.userId === userId && candidate.source === "triage" && candidate.triageItemId === triageItem.id)
+    .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))[0] || null;
+}
+
+function bagScanFactsFromLots(lotFacts, bag, triageTransfer) {
+  const active = (lotFacts || []).filter((candidate) => candidate.status !== "synced");
+  return {
+    inThisBag: (lotFacts || []).some((candidate) => candidate.id === bag.id),
+    otherBag: active.find((candidate) => candidate.bagDestination && candidate.id !== bag.id) || null,
+    auction: active.find((candidate) => !candidate.bagDestination && candidate.type === "leilao") || null,
+    triageTransfer: triageTransfer || null
+  };
+}
+
+// Regras 2 a 6 da bipagem de laudo na bag. Devolve o agrupamento automatico a absorver (ou null).
+function decideBagLaudoScan({ settings, triageItem, bag, facts }) {
+  assertLaudoFitsBag(settings, triageItem, bag);
+  if (facts.inThisBag) throw new Error("Este laudo ja esta nesta bag.");
+  if (facts.otherBag) throw new Error(`Este laudo ja esta na bag ${facts.otherBag.name}.`);
+  if (facts.auction) throw new Error(`Este laudo ja esta no agrupamento de leilao ${facts.auction.name}.`);
+  const transfer = facts.triageTransfer;
+  if (!transfer) return null;
+  const deposit = transfer.depositoDestino;
+  if (transfer.status === "synced") throw new Error(`Esta peca ja foi recebida em ${deposit}.`);
+  if (["checking", "divergent", "ready_sync"].includes(transfer.status)) throw new Error(`O recebimento desta peca ja comecou em ${deposit}.`);
+  if (transfer.status === "waiting_store" || transfer.status === "open") return transfer;
+  throw new Error(`Este laudo ja esta numa bag.`);
+}
+
+function bagRefusalForBaggedLotJson(db, lot) {
+  if (lot.status !== "bagged") return;
+  const bag = (db.transferLots || []).find((candidate) => candidate.id === lot.baggedIntoTransferLotId);
+  throw new Error(`Esta peca esta na bag ${bag?.name || ""}; receba pela bag.`.replace("bag ;", "bag;"));
+}
+
+async function bagRefusalForBaggedLotPg(client, lot) {
+  if (lot.status !== "bagged") return;
+  const result = await client.query("select name from transfer_lots where id = $1", [lot.baggedIntoTransferLotId || null]);
+  throw new Error(`Esta peca esta na bag ${result.rows[0]?.name || ""}; receba pela bag.`.replace("bag ;", "bag;"));
+}
+
+// Bag de saida (leilao) nao passa por recebimento, total, forcado nem divergencia no destino.
+// Le a configuracao pelo pool (sem DDL), entao pode ser chamada com a transacao aberta.
+async function assertBagReceivable(lot) {
+  if (!lot?.bagDestination) return;
+  const settings = lot.dispatchedAt ? null : await getUserTriageTransferSettings(lot.userId);
+  if (isExitBag(lot, settings)) throw new Error(EXIT_BAG_RECEIVE_REFUSAL);
+}
+
+// Total da bag: so fecha do zero (sem peca ja conferida, que ja foi ao Bling pela bipagem) e com o total esperado.
+function assertBagTotalConfirmable(items, receivedTotal) {
+  if ((items || []).some((item) => Number(item.quantidadeConferida || 0) > 0)) throw new Error(BAG_TOTAL_AFTER_PIECES_REFUSAL);
+  const expected = (items || []).reduce((sum, item) => sum + Number(item.quantidade || 0), 0);
+  if (Number(receivedTotal) !== expected) throw new Error(BAG_TOTAL_MISMATCH_REFUSAL);
+}
+
 function findAuctionGroupingTriageProduct(db, userId, code, transferLotId) {
   const candidates = triageCodeCandidates(code);
   const item = (db.triageItems || []).find((candidate) => (
@@ -10901,6 +11759,8 @@ function findAuctionGroupingTriageProduct(db, userId, code, transferLotId) {
   ));
   if (!item) return null;
   if (item.status !== "diagnosticado") throw new Error("Item de triagem ainda nao possui laudo salvo.");
+  const inBag = bagLotFactsJson(db, item).find((candidate) => candidate.bagDestination && candidate.status !== "synced");
+  if (inBag) throw new Error(`Este laudo ja esta na bag ${inBag.name}.`);
   const alreadyGrouped = (db.transferItems || []).some((transferItem) => {
     if (transferItem.transferLotId === transferLotId) return false;
     if (transferItem.triageItemId !== item.id) return false;
@@ -13143,7 +14003,13 @@ function transferLotFromRow(row) {
     diagnosisCondition: row.diagnosis_condition || "",
     triageDestination: row.triage_destination || "",
     wmsEnabled: Boolean(row.wms_enabled),
-    wmsPrefix: row.wms_prefix || ""
+    wmsPrefix: row.wms_prefix || "",
+    bagDestination: row.bag_destination || "",
+    baggedIntoTransferLotId: row.bagged_into_transfer_lot_id || "",
+    dispatchAuction: row.dispatch_auction || "",
+    dispatchCarrier: row.dispatch_carrier || "",
+    dispatchedAt: row.dispatched_at ? iso(row.dispatched_at) : null,
+    dispatchedByUserId: row.dispatched_by_user_id || null
   };
 }
 
@@ -13761,14 +14627,6 @@ function code39BarcodeValue(value) {
   return normalizeCode(value).replace(/[^0-9A-Z .$/+%-]/g, "-");
 }
 
-function normalizeText(value) {
-  return String(value || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .trim()
-    .toLowerCase();
-}
-
 function normalizeAcceptedDeposits(input = []) {
   const values = Array.isArray(input)
     ? input
@@ -14011,7 +14869,7 @@ function normalizePriceDisplaySettings(input = {}) {
   };
 }
 
-function normalizeTriageTransferSettings(input = {}) {
+export function normalizeTriageTransferSettings(input = {}) {
   const defaults = DEFAULT_TRIAGE_TRANSFER_SETTINGS;
   const defaultOriginDeposit = String(input.defaultOriginDeposit ?? input.default_origin_deposit ?? defaults.defaultOriginDeposit).trim();
   const destinations = normalizeTriageTransferDestinations(input.destinations || defaults.destinations);
@@ -14055,7 +14913,7 @@ function normalizeTriageTransferDestinations(input = []) {
     const depositName = String(row?.depositName ?? row?.deposit_name ?? row?.deposito ?? label).trim();
     if (!code || seen.has(code)) continue;
     if (code.length > 40) throw new Error("Codigo de destino deve ter no maximo 40 caracteres.");
-    normalized.push({ code, label: label || code, depositName });
+    normalized.push({ code, label: label || code, depositName, exit: Boolean(row?.exit) });
     seen.add(code);
   }
   if (!normalized.length) throw new Error("Cadastre pelo menos um destino de triagem.");
@@ -14090,16 +14948,6 @@ function normalizeTriageDiagnosisOptions(input = [], { defaultOriginDeposit = ""
   }
   if (!normalized.length) throw new Error("Cadastre pelo menos uma opcao de laudo.");
   return normalized;
-}
-
-function findTriageDiagnosisOption(settings, diagnosisCondition) {
-  const code = normalizeCode(diagnosisCondition);
-  return (settings?.diagnosisOptions || []).find((option) => option.code === code) || null;
-}
-
-function destinationDepositName(settings, destinationCode) {
-  const code = normalizeCode(destinationCode);
-  return (settings?.destinations || []).find((destination) => destination.code === code)?.depositName || "";
 }
 
 function normalizeTriageDiagnosisCondition(value, { allowEmpty = false } = {}) {
