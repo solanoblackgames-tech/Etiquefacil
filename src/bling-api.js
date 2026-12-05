@@ -664,11 +664,18 @@ export async function syncBlingStockTransfers({ integration, items, depositoOrig
   if (!destino?.id) throw new Error(`Deposito Bling de destino nao encontrado: ${depositoDestinoName}`);
   if (String(origem.id) === String(destino.id)) throw new Error("Escolha depositos diferentes para transferir.");
 
-  const results = [];
+  // Confere o cadastro de todos os SKUs ANTES do primeiro movimento: erro de cadastro nao deixa lote movido pela metade.
+  const productsBySku = new Map();
   for (const item of items) {
+    if (productsBySku.has(item.sku)) continue;
     const product = await client.findProductBySku(item.sku);
     if (!product?.id) throw new Error(`Produto ${item.sku} nao encontrado no Bling.`);
+    productsBySku.set(item.sku, product);
+  }
 
+  const results = [];
+  for (const item of items) {
+    const product = productsBySku.get(item.sku);
     const payloads = buildBlingStockTransferPayload(item, {
       productId: product.id,
       depositoOrigemId: origem.id,

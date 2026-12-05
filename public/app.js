@@ -3196,7 +3196,10 @@ function renderTriageDiagnosisRuleList(settings) {
   if (!wrapper) return;
   const deposits = triageAvailableDepositNames(settings);
   const rules = settings.diagnosisOptions?.length ? settings.diagnosisOptions : defaultTriageTransferSettings().diagnosisOptions;
-  wrapper.innerHTML = rules.map((rule) => triageDiagnosisRuleCard(rule, deposits, settings.defaultOriginDeposit)).join("");
+  wrapper.innerHTML = rules.map((rule) => triageDiagnosisRuleCard({
+    ...rule,
+    destinationExit: Boolean((settings.destinations || []).find((item) => item.code === (rule.destination || normalizeRuleCode(rule.depositDestination)))?.exit)
+  }, deposits, settings.defaultOriginDeposit)).join("");
 }
 
 function renderTriageWmsDepositList(settings) {
@@ -3543,6 +3546,10 @@ function triageDiagnosisRuleCard(rule = {}, deposits = [], defaultOriginDeposit 
         <select name="depositDestination" ${deposits.length ? "" : "disabled"} required>${depositOptions}</select>
       </label>
       <label class="check-option">
+        <input name="destinationExit" type="checkbox" ${rule.destinationExit ? "checked" : ""} />
+        Saida (nao e recebida no destino)
+      </label>
+      <label class="check-option">
         <input name="transferEnabled" type="checkbox" ${rule.transferEnabled === false ? "" : "checked"} />
         Gerar transferencia
       </label>
@@ -3578,9 +3585,13 @@ function profileTriageRulesPayload(form) {
       transferEnabled: Boolean(card.querySelector('[name="transferEnabled"]')?.checked)
     };
   });
+  const exitByDestination = new Set();
+  cards.forEach((card, index) => {
+    if (card.querySelector('[name="destinationExit"]')?.checked) exitByDestination.add(diagnosisOptions[index].destination);
+  });
   const destinations = [...new Map(diagnosisOptions.map((rule) => [
     rule.destination,
-    { code: rule.destination, label: rule.depositDestination, depositName: rule.depositDestination }
+    { code: rule.destination, label: rule.depositDestination, depositName: rule.depositDestination, exit: exitByDestination.has(rule.destination) }
   ])).values()];
   const wmsDeposits = [...form.querySelectorAll("[data-wms-deposit-card]")].map((card) => ({
     depositName: String(card.querySelector('[name="wmsDepositName"]')?.value || "").trim(),
@@ -5911,6 +5922,7 @@ async function applyRouteFromLocation({ replace = false } = {}) {
   }
 
   if (route.view === "triage") applyTriageFiltersFromQuery();
+  if (route.view === "transfers" && route.transferLotId) state.selectedTransferLotId = route.transferLotId;
   setMainTab(route.view, {
     push: false,
     resetSelection: route.view === "lots",
@@ -5933,7 +5945,7 @@ function parseRoute(pathname) {
   if (parts[0] === "busca") return { view: "search" };
   if (parts[0] === "transferencias" && parts[1] && (parts[2] === "aceite" || parts[2] === "wms")) return { view: "transferAccept", transferLotId: parts[1], transferMode: parts[2] };
   if (parts[0] === "transferencias" && parts[1] && parts[2] === "loja") return { view: "transferReceive", transferLotId: parts[1] };
-  if (parts[0] === "transferencias") return { view: "transfers" };
+  if (parts[0] === "transferencias") return parts[1] ? { view: "transfers", transferLotId: parts[1] } : { view: "transfers" };
   if (parts[0] === "expedicao") return { view: "expedition" };
   if (parts[0] === "estoque") return { view: "stock" };
   if (parts[0] === "laudo" && parts[1]) return { view: "triageView", triageCode: parts[1] };
@@ -6011,6 +6023,7 @@ function setMainTab(tab, { push = true, resetSelection = false, triageViewOnly =
   if (target === "profile") setProfileSection(state.profileSection || "entries");
   if (target === "transfers") {
     loadBlingDeposits();
+    loadBagDestinations();
     loadTransferLots(state.selectedTransferLotId);
   }
   if (target === "expedition") loadExpedition(state.selectedExpeditionOrderId);
@@ -7331,6 +7344,92 @@ function transferReceiveApiBase(transferLotId) {
   return `${prefix}/${encodeURIComponent(transferLotId)}`;
 }
 
+function bagMissingCount(lot) {
+  return (lot?.items || []).reduce((sum, item) => sum + Math.max(0, Number(item.quantidade || 0) - Number(item.quantidadeConferida || 0)), 0);
+}
+
+// Lista de pecas da bag na loja: Recebidas / Faltam, uma linha por laudo.
+function bagReceiveListMarkup(lot) {
+  if (!lot?.bagDestination) return "";
+  const row = (item) => `<li><strong>${escapeHtml(item.triageCode || item.codigoMl || "")}</strong> <span>${escapeHtml(item.sku)}</span> <span class="muted">${escapeHtml(item.descricao || "")}</span></li>`;
+  const received = (lot.items || []).filter((item) => Number(item.quantidadeConferida || 0) >= Number(item.quantidade || 0));
+  const missing = (lot.items || []).filter((item) => Number(item.quantidadeConferida || 0) < Number(item.quantidade || 0));
+  return `<div class="bag-receive-lists">
+    <section class="bag-receive-list"><h3>Recebidas (${received.length})</h3><ul>${received.map(row).join("") || '<li class="muted">Nenhuma ainda.</li>'}</ul></section>
+    <section class="bag-receive-list"><h3>Faltam (${missing.length})</h3><ul>${missing.map(row).join("") || '<li class="muted">Nada falta.</li>'}</ul></section>
+  </div>`;
+}
+
+function bagReceiveScanMarkup(lot) {
+  return `<form id="bagReceiveScanForm" class="search-bar bag-receive-scan">
+    <input id="bagReceiveScanInput" name="code" placeholder="Bipe o laudo" aria-label="Bipe o laudo" autocomplete="off" required />
+    <button type="submit">Bipe o laudo</button>
+  </form>
+  ${bagReceiveListMarkup(lot)}`;
+}
+
+// Fechar bag: so bag de entrada, ja liberada e ainda nao sincronizada. Com pecas faltando devolve as que nao
+// chegaram; sem faltantes so marca a bag como sincronizada (tudo ja foi movido ou esta na fila).
+function bagCloseMissingMarkup(lot) {
+  if (!lot?.bagDestination || lot.bagExit || lot.status === "synced" || lot.status === "open") return "";
+  const missing = bagMissingCount(lot);
+  return `<button type="button" class="ghost danger" data-close-bag-missing="${escapeHtml(lot.id)}" data-missing-count="${missing}">${missing ? "Fechar bag com faltantes" : "Fechar bag"}</button>`;
+}
+
+async function submitBagReceiveScan(event, transferLotId) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const input = form.querySelector("input[name=code]");
+  const code = normalizeCode(input.value);
+  if (!code) return;
+  const message = $("#transferReceiveMessage");
+  const button = form.querySelector("button");
+  button.disabled = true;
+  try {
+    const response = await api(`${transferReceiveApiBase(transferLotId)}/receive-scan`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code })
+    });
+    renderTransferReceivePage(response.lot);
+    const updated = $("#transferReceiveMessage");
+    if (updated) {
+      updated.style.color = "#0f766e";
+      updated.textContent = `Laudo ${code} recebido.`;
+    }
+    $("#bagReceiveScanInput")?.focus();
+  } catch (error) {
+    message.style.color = "";
+    message.textContent = error.message;
+    input.value = "";
+    input.focus();
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function closeBagMissing(transferLotId, button) {
+  const count = Number(button.dataset.missingCount || 0);
+  if (!confirm(count ? `${count} pecas nao chegaram e voltam para pendente. Fechar a bag?` : "Fechar a bag?")) return;
+  button.disabled = true;
+  try {
+    await api(`/api/transfer-lots/${encodeURIComponent(transferLotId)}/close-missing`, { method: "POST" });
+    if (state.transferReceiveOnly) {
+      const response = await api(transferReceiveApiBase(transferLotId));
+      renderTransferReceivePage(response.lot);
+    } else {
+      await loadTransferLots(transferLotId);
+    }
+  } catch (error) {
+    const message = $("#transferReceiveMessage") || $("#transferScanMessage");
+    if (message) {
+      message.style.color = "";
+      message.textContent = error.message;
+    }
+    button.disabled = false;
+  }
+}
+
 function renderTransferReceivePage(lot, { suppressInputFocus = false } = {}) {
   const detail = $("#transferDetail");
   if (isTransferReceiveComplete(lot)) {
@@ -7352,6 +7451,9 @@ function renderTransferReceivePage(lot, { suppressInputFocus = false } = {}) {
         <div>
           <span class="muted">${escapeHtml(lot.depositoOrigem)} para ${escapeHtml(lot.depositoDestino)}</span>
           <h2>${escapeHtml(lot.name)}</h2>
+          ${lot.bagDestination ? `<span class="badge bag-badge">${escapeHtml(lot.bagLabel || lot.bagDestination)}</span>` : ""}
+          ${transferDispatchInfoMarkup(lot)}
+          ${lot.status === "bagged" ? bagLinkMarkup(lot) : ""}
           ${lot.descricao ? `<p class="muted transfer-description">${escapeHtml(lot.descricao)}</p>` : ""}
         </div>
         <div class="transfer-status-group">
@@ -7366,7 +7468,7 @@ function renderTransferReceivePage(lot, { suppressInputFocus = false } = {}) {
       </div>
       <form id="transferTotalReceiveForm" class="transfer-total-form">
         <label>Total recebido
-          <input id="transferTotalReceivedInput" name="receivedTotal" type="number" min="0" step="1" inputmode="numeric" value="${expected}" autocomplete="off" ${suppressInputFocus ? "" : "autofocus"} required />
+          <input id="transferTotalReceivedInput" name="receivedTotal" type="number" min="0" step="1" inputmode="numeric" value="${lot.bagDestination ? "" : expected}" autocomplete="off" ${suppressInputFocus || lot.bagDestination ? "" : "autofocus"} required />
         </label>
         <label>Operador
           <input name="reporterName" maxlength="120" autocomplete="name" placeholder="Nome de quem recebeu" />
@@ -7374,6 +7476,8 @@ function renderTransferReceivePage(lot, { suppressInputFocus = false } = {}) {
         <button type="submit">${finishLabel}</button>
       </form>
       <div id="transferReceiveMessage" class="message"></div>
+      ${lot.bagDestination ? bagReceiveScanMarkup(lot) : ""}
+      ${lot.bagDestination && !state.transferReceivePublic ? `<div class="actions">${bagCloseMissingMarkup(lot)}</div>` : ""}
       ${transferDivergenceReportPanel(lot)}
       <details class="transfer-items-panel" open>
         <summary>
@@ -7394,7 +7498,8 @@ function renderTransferReceivePage(lot, { suppressInputFocus = false } = {}) {
   `;
   $("#transferTotalReceiveForm").addEventListener("submit", (event) => submitTransferTotalReceive(event, lot.id));
   detail.querySelector("#transferDivergenceForm")?.addEventListener("submit", (event) => submitTransferDivergenceReport(event, lot.id));
-  if (!suppressInputFocus) schedulePrimaryInputFocus(["#transferTotalReceivedInput"]);
+  detail.querySelector("#bagReceiveScanForm")?.addEventListener("submit", (event) => submitBagReceiveScan(event, lot.id));
+  if (!suppressInputFocus) schedulePrimaryInputFocus([lot.bagDestination ? "#bagReceiveScanInput" : "#transferTotalReceivedInput"]);
 }
 
 function renderTransferWmsEntryPage(lot, { suppressInputFocus = false } = {}) {
@@ -7443,6 +7548,7 @@ function renderTransferWmsEntryPage(lot, { suppressInputFocus = false } = {}) {
       <p id="transferWmsSuggestion" class="wms-suggestion"></p>
       ${state.pendingTransferConfirmation ? transferPendingConfirmation(state.pendingTransferConfirmation) : ""}
       <div id="transferReceiveMessage" class="message"></div>
+      ${lot.bagDestination && !state.transferReceivePublic ? `<div class="actions">${bagCloseMissingMarkup(lot)}</div>` : ""}
       ${transferDivergenceReportPanel(lot)}
       <details class="transfer-items-panel" open>
         <summary>
@@ -7515,6 +7621,7 @@ function renderTransferReceiveCompletePage(lot) {
         ${metric("Diferenca", transferTotalDifferenceLabel(lot))}
       </div>
       <div id="transferReceiveMessage" class="message transfer-complete-message">Pode fechar esta tela.</div>
+      ${lot.bagDestination && !state.transferReceivePublic ? `<div class="actions">${bagCloseMissingMarkup(lot)}</div>` : ""}
       <details class="transfer-items-panel" open>
         <summary>
           <span>Material ${lot.wmsEnabled ? "alocado" : "conferido"}</span>
@@ -8980,17 +9087,58 @@ function handleTransferTypeChange() {
   updateTransferTypeFields();
 }
 
+// Tipos "bag:<CODIGO>" escolhem um destino da triagem; o servidor define os depositos.
+function transferTypeUsesDeposits(type) {
+  const value = String(type || "transferencia");
+  return value !== "leilao" && !value.startsWith("bag:");
+}
+
+function transferLotPayload(values = {}) {
+  const type = String(values.type || "transferencia");
+  if (type.startsWith("bag:")) {
+    return { descricao: values.descricao, type: "transferencia", bagDestination: type.slice(4) };
+  }
+  return { ...values };
+}
+
+function transferBagTypeOptionsMarkup(destinations = []) {
+  return [
+    '<option value="transferencia">Transferencia comum</option>',
+    ...destinations.map((destination) => `<option value="bag:${escapeHtml(destination.code)}">Bag: ${escapeHtml(destination.label || destination.code)}${destination.exit ? " (saida)" : ""}</option>`),
+    '<option value="leilao">Leilao (kit)</option>'
+  ].join("");
+}
+
+function renderTransferTypeOptions() {
+  const select = $("#transferLotForm select[name='type']");
+  if (!select) return;
+  const previous = select.value;
+  select.innerHTML = transferBagTypeOptionsMarkup(state.bagDestinations || []);
+  if ([...select.options].some((option) => option.value === previous)) select.value = previous;
+  updateTransferTypeFields();
+}
+
+async function loadBagDestinations() {
+  try {
+    const response = await api("/api/triage/settings");
+    state.bagDestinations = response.settings?.destinations || [];
+  } catch {
+    state.bagDestinations = state.triageTransferSettings?.destinations || [];
+  }
+  renderTransferTypeOptions();
+}
+
 function updateTransferTypeFields() {
   const form = $("#transferLotForm");
   if (!form) return;
   const type = form.elements.namedItem("type")?.value || "transferencia";
-  const auction = type === "leilao";
+  const usesDeposits = transferTypeUsesDeposits(type);
   form.querySelectorAll("[data-transfer-deposit-field]").forEach((field) => {
-    field.classList.toggle("hidden", auction);
+    field.classList.toggle("hidden", !usesDeposits);
     const select = field.querySelector("select");
     if (!select) return;
-    select.required = !auction;
-    if (auction) select.value = "";
+    select.required = usesDeposits;
+    if (!usesDeposits) select.value = "";
   });
 }
 
@@ -9001,8 +9149,8 @@ async function createTransferLot(event) {
   $("#transferMessage").textContent = "";
   button.disabled = true;
   try {
-    const payload = Object.fromEntries(new FormData(form));
-    if (payload.type !== "leilao" && normalizeCode(payload.depositoOrigem) === normalizeCode(payload.depositoDestino)) {
+    const payload = transferLotPayload(Object.fromEntries(new FormData(form)));
+    if (!payload.bagDestination && payload.type !== "leilao" && normalizeCode(payload.depositoOrigem) === normalizeCode(payload.depositoDestino)) {
       throw new Error("Escolha depositos diferentes para origem e destino.");
     }
     const response = await api("/api/transfer-lots", {
@@ -9015,7 +9163,9 @@ async function createTransferLot(event) {
     $("#transferMessage").style.color = "#0f766e";
     $("#transferMessage").textContent = payload.type === "leilao"
       ? "Agrupamento de leilao criado. Bipe etiquetas de triagem ou SKUs."
-      : "Agrupamento de transferencia criado. Pode comecar a bipar.";
+      : payload.bagDestination
+        ? "Bag criada. Pode comecar a bipar."
+        : "Agrupamento de transferencia criado. Pode comecar a bipar.";
     // A criacao ja retorna o detalhe completo: abra a bipagem sem depender
     // de outras duas consultas, que podem falhar depois de o lote ser salvo.
     state.selectedTransferLotId = response.lot.id;
@@ -9051,6 +9201,8 @@ function renderTransferLots() {
       <span class="muted">${escapeHtml(lot.depositoOrigem)} → ${escapeHtml(lot.depositoDestino)}</span>
       ${lot.source === "triage" ? `<span class="muted">Origem: Triagem${lot.diagnosisCondition ? ` - ${escapeHtml(triageDiagnosisConditionLabel(lot.diagnosisCondition))}` : ""}</span>` : ""}
       ${lot.divergenceCount ? `<span class="transfer-error-count">${lot.divergenceCount} erro${lot.divergenceCount === 1 ? "" : "s"} producao</span>` : ""}
+      ${lot.bagDestination ? `<span class="badge bag-badge">${escapeHtml(lot.bagLabel || lot.bagDestination)}</span>` : ""}
+      ${lot.status === "bagged" ? bagLinkMarkup(lot) : ""}
       <span class="badge ${transferStatusClass(lot.status)}">${transferStatusLabel(lot.status, lot)}</span>
     </article>
   `).join("");
@@ -9214,8 +9366,16 @@ async function selectTransferLot(transferLotId) {
   renderTransferDetail(response.lot);
 }
 
+// Envio manual ao Bling pela tela do agrupamento. Bag nunca: recebimento peca a peca, total ou Registrar saida.
+function transferBlingActions(lot, canSync) {
+  const bag = Boolean(lot?.bagDestination);
+  const auction = transferLotType(lot) === "leilao";
+  return { kit: Boolean(canSync) && !bag, sync: Boolean(canSync) && !auction && !bag };
+}
+
 function renderTransferDetail(lot, { lastCode = "" } = {}) {
   const canSync = !["operator", "account_admin"].includes(state.user?.role);
+  const blingActions = transferBlingActions(lot, canSync);
   const synced = lot.status === "synced";
   const cdLocked = lot.status !== "open";
   const auction = transferLotType(lot) === "leilao";
@@ -9255,11 +9415,15 @@ function renderTransferDetail(lot, { lastCode = "" } = {}) {
       <div class="actions">
         ${lot.items.length ? `<a class="button-link" href="/api/transfer-lots/${encodeURIComponent(lot.id)}/files">Baixar arquivos do lote (Excel + fotos)</a>` : ""}
         <button type="button" data-print-transfer-qr="${escapeHtml(lot.id)}" ${!lot.items.length ? "disabled" : ""}>Imprimir QR do agrupamento</button>
-        <button type="button" data-release-transfer="${escapeHtml(lot.id)}" ${synced || cdLocked || !lot.items.length ? "disabled" : ""}>${auction ? "Fechar agrupamento" : lot.wmsEnabled ? "Liberar para WMS" : lot.source === "triage" ? "Liberar para aceite" : "Liberar para loja"}</button>
-        ${auction ? "" : `<a class="button-link" href="${escapeHtml(transferReceivePath(lot))}">${lot.wmsEnabled ? "Alocar produto" : lot.source === "triage" ? "Aceitar entrada fisica" : "Abrir conferencia da loja"}</a>`}
+        ${lot.bagExit
+          ? `<button type="button" data-dispatch-transfer="${escapeHtml(lot.id)}" ${lot.dispatchedAt || cdLocked || !lot.items.length ? "disabled" : ""}>Registrar saida</button>`
+          : `<button type="button" data-release-transfer="${escapeHtml(lot.id)}" ${synced || cdLocked || !lot.items.length ? "disabled" : ""}>${auction ? "Fechar agrupamento" : lot.wmsEnabled ? "Liberar para WMS" : lot.source === "triage" ? "Liberar para aceite" : "Liberar para loja"}</button>`}
+        ${bagCloseMissingMarkup(lot)}
+        ${lot.bagDestination && lot.status === "open" ? `<button type="button" class="ghost danger" data-delete-bag="${escapeHtml(lot.id)}">Excluir bag</button>` : ""}
+        ${auction || lot.bagExit ? "" : `<a class="button-link" href="${escapeHtml(transferReceivePath(lot))}">${lot.wmsEnabled ? "Alocar produto" : lot.source === "triage" ? "Aceitar entrada fisica" : "Abrir conferencia da loja"}</a>`}
       </div>
-      ${canSync ? `<div class="actions"><label>Preco de venda do lote (R$) <input id="transferKitSalePrice" type="number" min="0.01" step="0.01" inputmode="decimal" placeholder="0,00" /></label><button type="button" data-create-auction-kit="${escapeHtml(lot.id)}" ${!lot.items.length || (auction && lot.status !== "ready_sync") ? "disabled" : ""}>${auction ? synced ? "Lote criado no Bling" : "Criar lote no Bling" : "Transformar em produto no Bling"}</button><small>Kit com estoque virtual e baixa nos componentes. ${auction ? "Feche o agrupamento antes de criar." : "Usa todos os SKUs e quantidades bipadas. Ao criar, a montagem do agrupamento sera encerrada."}</small></div>` : ""}
-      <div class="actions ${canSync && !auction ? "" : "hidden"}">
+      ${blingActions.kit ? `<div class="actions"><label>Preco de venda do lote (R$) <input id="transferKitSalePrice" type="number" min="0.01" step="0.01" inputmode="decimal" placeholder="0,00" /></label><button type="button" data-create-auction-kit="${escapeHtml(lot.id)}" ${!lot.items.length || (auction && lot.status !== "ready_sync") ? "disabled" : ""}>${auction ? synced ? "Lote criado no Bling" : "Criar lote no Bling" : "Transformar em produto no Bling"}</button><small>Kit com estoque virtual e baixa nos componentes. ${auction ? "Feche o agrupamento antes de criar." : "Usa todos os SKUs e quantidades bipadas. Ao criar, a montagem do agrupamento sera encerrada."}</small></div>` : ""}
+      <div class="actions ${blingActions.sync ? "" : "hidden"}">
         <button type="button" data-sync-transfer="${escapeHtml(lot.id)}" ${synced || !lot.items.length || !(lot.totalReceived || 0) ? "disabled" : ""}>Enviar transferencia ao Bling</button>
       </div>
       <div class="diverse-table transfer-table">
@@ -9354,6 +9518,7 @@ function transferLotType(lot = {}) {
 }
 
 function transferStatusLabel(status, lot = {}) {
+  if (status === "bagged") return "Na bag";
   if (transferLotType(lot) === "leilao") {
     return ({
       open: "Em montagem",
@@ -9502,6 +9667,21 @@ async function handleTransferDetailClick(event) {
   const release = event.target.closest("[data-release-transfer]");
   if (release) await releaseTransferLot(release.dataset.releaseTransfer, release);
 
+  const dispatch = event.target.closest("[data-dispatch-transfer]");
+  if (dispatch) await dispatchBag(dispatch.dataset.dispatchTransfer, dispatch);
+
+  const closeMissing = event.target.closest("[data-close-bag-missing]");
+  if (closeMissing) await closeBagMissing(closeMissing.dataset.closeBagMissing, closeMissing);
+
+  const delBag = event.target.closest("[data-delete-bag]");
+  if (delBag) await deleteBag(delBag.dataset.deleteBag, delBag);
+
+  const openLot = event.target.closest("[data-open-transfer-lot]");
+  if (openLot) {
+    event.preventDefault();
+    if (openLot.dataset.openTransferLot) await selectTransferLot(openLot.dataset.openTransferLot);
+  }
+
   const qr = event.target.closest("[data-print-transfer-qr]");
   if (qr) showTransferQrLabel(qr.dataset.printTransferQr);
 }
@@ -9526,6 +9706,77 @@ async function releaseTransferLot(transferLotId, button) {
   }
 }
 
+function bagLinkMarkup(lot) {
+  const bag = (state.transferLots || []).find((item) => item.id === lot.baggedIntoTransferLotId);
+  const name = bag?.name || lot.baggedIntoTransferLotId || "";
+  if (!name) return "";
+  return `<span class="muted">Na bag: <a href="#" data-open-transfer-lot="${escapeHtml(lot.baggedIntoTransferLotId || "")}">${escapeHtml(name)}</a></span>`;
+}
+
+function transferDispatchInfoMarkup(lot) {
+  if (!lot.dispatchedAt) return "";
+  const when = new Date(lot.dispatchedAt);
+  const text = Number.isNaN(when.getTime()) ? "" : when.toLocaleString("pt-BR");
+  return `<p class="muted transfer-description">Saida registrada: leilao ${escapeHtml(lot.dispatchAuction || "-")} · levado por ${escapeHtml(lot.dispatchCarrier || "-")}${text ? ` · ${escapeHtml(text)}` : ""}</p>`;
+}
+
+function bagQrLabelMarkup(lot = {}) {
+  const title = lot.bagExit
+    ? `LEILAO — ${lot.depositoDestino || ""}`
+    : `BAG ${lot.bagLabel || lot.bagDestination || ""}`;
+  return `
+    <section class="transfer-qr-label bag-qr-label">
+      <header class="transfer-label-header bag-label-title">
+        <strong>${escapeHtml(lot.bagExit ? title : title.toUpperCase())}</strong>
+      </header>
+      <img src="/api/transfer-lots/${encodeURIComponent(lot.id)}/qr.svg" alt="QR Code da bag" />
+      <div class="transfer-label-info">
+        <p><b>${escapeHtml(lot.depositoOrigem || "-")} → ${escapeHtml(lot.depositoDestino || "-")}</b></p>
+        <p>${escapeHtml(String(lot.totalQty || 0))} pecas · ${escapeHtml(String(lot.totalSkus || 0))} SKUs</p>
+        <small>${escapeHtml(lot.name || lot.id)}</small>
+      </div>
+    </section>
+  `;
+}
+
+async function deleteBag(transferLotId, button) {
+  if (!confirm("Excluir esta bag? As transferencias absorvidas voltam a ficar abertas.")) return;
+  button.disabled = true;
+  try {
+    await api(`/api/transfer-lots/${encodeURIComponent(transferLotId)}`, { method: "DELETE" });
+    state.selectedTransferLotId = "";
+    clearTransferDetail();
+    await loadTransferLots("");
+  } catch (error) {
+    $("#transferScanMessage").style.color = "";
+    $("#transferScanMessage").textContent = error.message;
+    button.disabled = false;
+  }
+}
+
+async function dispatchBag(transferLotId, button) {
+  const auctionName = (prompt("Para qual leilao") || "").trim();
+  if (!auctionName) return;
+  const carrierName = (prompt("Quem levou") || "").trim();
+  if (!carrierName) return;
+  button.disabled = true;
+  try {
+    const response = await api(`/api/transfer-lots/${encodeURIComponent(transferLotId)}/dispatch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auctionName, carrierName })
+    });
+    if (response.lot) renderTransferDetail(response.lot);
+    await loadTransferLots(transferLotId);
+    $("#transferScanMessage").style.color = "#0f766e";
+    $("#transferScanMessage").textContent = "Saida registrada.";
+  } catch (error) {
+    $("#transferScanMessage").style.color = "";
+    $("#transferScanMessage").textContent = error.message;
+    button.disabled = false;
+  }
+}
+
 function showTransferQrLabel(transferLotId) {
   const lot = state.transferLots.find((item) => item.id === transferLotId);
   const receiveUrl = `${window.location.origin}${transferReceivePath(lot || { id: transferLotId })}`;
@@ -9533,7 +9784,7 @@ function showTransferQrLabel(transferLotId) {
   state.labelMeta = null;
   state.labelQuantity = 1;
   state.labelReturnFocusSelectors = currentLabelReturnFocusSelectors();
-  state.labelPrintMarkup = `
+  state.labelPrintMarkup = lot?.bagDestination ? bagQrLabelMarkup(lot) : `
     <section class="transfer-qr-label">
       <header class="transfer-label-header">
         <strong>AGRUPAMENTO</strong>

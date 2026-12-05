@@ -54,6 +54,8 @@ import { buildRuntimeConfig } from "./config.js";
 import { createSender, initGlobalview } from "./globalview.js";
 import { clientErrorRoute, noteApiError, observeApi, processHandlers, rememberSessionUser } from "./globalview-express.js";
 import { DEFAULT_NCM_BY_CATEGORY } from "./ncm-categories.js";
+import { confirmTotalAndQueue, dispatchBagAndSync, recordBagMissingTriage, operatorActorId, receivePieceAndSync, receiveScanForOperator, runStockTransferJob, syncTransferLotToBling } from "./bag-dispatch.js";
+import { bagForceReceiveRefusal, bagManualBlingRefusal, transferItemsForBling, transferQrPath } from "./bags.js";
 import { sessionUserGuard } from "./session-user-guard.js";
 import { buildSecuritySealsPdf, fullPageSealQuantity, normalizeSecuritySealOptions } from "./security-seals.js";
 import { buildWmsLocationLabelsPdf, buildWmsPositionCodes, normalizeExpeditionDocument, normalizeWmsDeposit } from "./wms-labels.js";
@@ -89,6 +91,7 @@ import {
   deleteUser,
   deleteUserLot,
   deleteLotRzItem,
+  deleteBag,
   deleteTransferLotItem,
   decrementDiverseLotItemQuantity,
   decrementTransferLotItem,
@@ -145,6 +148,8 @@ import {
   resumeUserBlingSyncJobs,
   markBlingSyncJobSucceeded,
   markTransferLotSynced,
+  closeBagWithMissing,
+  undoBagTotalConfirmation,
   reserveBlingKitName,
   countCatalogProductsForAdmin,
   listCatalogProductsForAdmin,
@@ -159,8 +164,10 @@ import {
   lookupTriageItemByScan,
   lookupTriageProduct,
   recordOperatorActivity,
+  recordWorkspaceActivity,
   receivePublicTransferLotScan,
   receiveTransferLotScan,
+  registerBagDispatch,
   releaseTransferLotForStore,
   reportTransferLotDivergence,
   reviewCatalogRequest,
@@ -1626,6 +1633,7 @@ app.post("/api/transfer-lots", requireAuth, requireTransferAccess, async (req, r
       depositoOrigem: req.body.depositoOrigem,
       depositoDestino: req.body.depositoDestino,
       type: req.body.type || req.body.tipo,
+      bagDestination: req.body.bagDestination,
       createdByUserId: req.session.user?.id
     });
     await recordOperatorActivity(req.session.user, "create_transfer_lot", { transferLotId: lot.id });
@@ -1652,11 +1660,19 @@ app.post("/api/transfer-lots/:transferLotId/scan", requireAuth, requireTransferA
   try {
     const code = String(req.body.code || req.body.codigoMl || "").trim().toUpperCase();
     await recordOperatorActivity(req.session.user, "scan_transfer", { transferLotId: req.params.transferLotId, code });
-    res.json(await scanTransferLotWithBlingFallback({
+    const result = await scanTransferLotWithBlingFallback({
       userId: workspaceUserId(req),
       transferLotId: req.params.transferLotId,
       code
-    }));
+    });
+    if (result?.lot?.bagDestination) {
+      await recordOperatorActivity(req.session.user, "bag_add_triage", {
+        transferLotId: req.params.transferLotId,
+        code,
+        triageTransferLotId: result.baggedTriageTransferLotId || ""
+      });
+    }
+    res.json(result);
   } catch (error) {
     sendError(res, error);
   }
@@ -1678,7 +1694,32 @@ app.post("/api/transfer-lots/:transferLotId/receive-scan", requireAuth, requireS
     const code = String(req.body.code || req.body.codigoMl || "").trim().toUpperCase();
     const wmsLocation = String(req.body.wmsLocation || req.body.posicaoWms || "").trim();
     await recordOperatorActivity(req.session.user, "receive_transfer", { transferLotId: req.params.transferLotId, code, wmsLocation });
-    res.json(await receiveTransferLotScan({ userId: workspaceUserId(req), transferLotId: req.params.transferLotId, code, wmsLocation }));
+    res.json(await receiveScanForOperator({
+      userId: workspaceUserId(req),
+      transferLotId: req.params.transferLotId,
+      code,
+      wmsLocation,
+      observacaoFor: (lot) => transferAcceptanceObservation(lot, req.session.user),
+      actorUserId: operatorActorId(req.session.user)
+    }, blingTransferDeps));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+app.post("/api/transfer-lots/:transferLotId/close-missing", requireAuth, requireStockTransferAcceptanceAccess, async (req, res) => {
+  try {
+    await requireTransferLotAcceptanceDeposit(req, res);
+    const userId = workspaceUserId(req);
+    const result = await closeBagWithMissing({ userId, transferLotId: req.params.transferLotId });
+    const restoredIds = result.restoredTriageTransferLotIds || [];
+    try {
+      await recordOperatorActivity(req.session.user, "bag_close_missing", { transferLotId: req.params.transferLotId, restoredCount: restoredIds.length });
+    } catch (activityError) {
+      console.warn("Falha ao registrar bag_close_missing:", activityError?.message || activityError);
+    }
+    await recordBagMissingTriage(blingTransferDeps, { ownerUserId: userId, actorUserId: operatorActorId(req.session.user), transferLotId: req.params.transferLotId, restoredIds });
+    res.json(result);
   } catch (error) {
     sendError(res, error);
   }
@@ -1715,23 +1756,13 @@ app.post("/api/transfer-lots/:transferLotId/confirm-total", requireAuth, require
     const existingLot = await getTransferLotDetail(userId, req.params.transferLotId);
     if (!existingLot) return res.status(404).json({ error: "Estrutura de transferencia nao encontrada." });
     await requireTransferLotAcceptanceDeposit(req, res, existingLot);
-    const result = await confirmPublicTransferLotTotal({
+    const { result, transfer: transferResult } = await confirmTotalAndQueue({
       transferLotId: req.params.transferLotId,
       receivedTotal: req.body?.receivedTotal,
-      reporterName: req.body?.reporterName || operatorAuditLabel(req.session.user)
-    });
-    const items = transferItemsForBling(result.lot);
-    const observacao = transferAcceptanceObservation(result.lot, req.session.user);
-    const queuedJob = await enqueueStockTransferSync({
-      userId: result.lot.userId,
-      lot: result.lot,
-      items,
-      observacao,
-      errorMessage: "Transferencia aceita fisicamente aguardando envio ao Bling.",
-      markLotSynced: true
-    });
-    scheduleBlingSyncQueue();
-    const transferResult = { ok: false, queued: true, status: "queued", jobId: queuedJob.id };
+      reporterName: req.body?.reporterName || operatorAuditLabel(req.session.user),
+      observacaoFor: (lot) => transferAcceptanceObservation(lot, req.session.user),
+      actorUserId: operatorActorId(req.session.user)
+    }, blingTransferDeps);
     const currentLot = await getTransferLotDetail(userId, req.params.transferLotId);
     res.json({ ...result, lot: currentLot, transfer: transferResult });
   } catch (error) {
@@ -1746,6 +1777,8 @@ app.post("/api/transfer-lots/:transferLotId/force-receive-scan", requireAuth, re
     const existingLot = await getTransferLotDetail(userId, req.params.transferLotId);
     if (!existingLot) return res.status(404).json({ error: "Estrutura de transferencia nao encontrada." });
     await requireTransferLotAcceptanceDeposit(req, res, existingLot);
+    const forceRefusal = bagForceReceiveRefusal(existingLot);
+    if (forceRefusal) return res.status(400).json({ error: forceRefusal });
     const code = String(req.body.code || req.body.codigoMl || "").trim().toUpperCase();
     const reason = normalizeRequiredJustification(req.body.reason || req.body.justificativa);
     const wmsLocation = String(req.body.wmsLocation || req.body.posicaoWms || "").trim();
@@ -1773,56 +1806,23 @@ app.post("/api/transfer-lots/:transferLotId/force-receive-scan", requireAuth, re
 });
 
 app.post("/api/public/transfer-lots/:transferLotId/receive-scan", requirePublicTransferReceiveAllowed, async (req, res) => {
-  let result = null;
   try {
     const code = String(req.body.code || req.body.codigoMl || "").trim().toUpperCase();
     const wmsLocation = String(req.body.wmsLocation || req.body.posicaoWms || "").trim();
-    result = await receivePublicTransferLotScan({ transferLotId: req.params.transferLotId, code, wmsLocation });
-    let transferResult;
-    try {
-      transferResult = await syncSingleReceivedTransferItem(result.lot, result.item);
-      if (Number(result.lot?.totalPending || 0) === 0 && !Number(result.lot?.divergenceCount || 0)) {
-        await markTransferLotSynced(result.lot.userId, result.lot.id);
-        result.lot.status = "synced";
-      }
-    } catch (blingError) {
-      const items = [{ ...result.item, quantidade: 1 }];
-      await enqueueStockTransferSync({
-        userId: result.lot.userId,
-        lot: result.lot,
-        items,
-        observacao: `Transferencia Etiquefacil ${result.lot.name} - conferencia QR`,
-        errorMessage: blingError.message,
-        markLotSynced: Number(result.lot?.totalPending || 0) === 0 && !Number(result.lot?.divergenceCount || 0)
-      });
-      transferResult = { ok: false, queued: true, error: blingError.message };
-    }
-    res.json({ ...result, transfer: transferResult });
+    res.json(await receivePieceAndSync({ transferLotId: req.params.transferLotId, code, wmsLocation }, blingTransferDeps));
   } catch (error) {
-    if (result?.item?.id) await undoPublicTransferLotScan({ transferLotId: req.params.transferLotId, itemId: result.item.id }).catch(() => null);
     sendError(res, error);
   }
 });
 
 app.post("/api/public/transfer-lots/:transferLotId/confirm-total", requirePublicTransferReceiveAllowed, async (req, res) => {
   try {
-    const result = await confirmPublicTransferLotTotal({
+    const { result, transfer: transferResult } = await confirmTotalAndQueue({
       transferLotId: req.params.transferLotId,
       receivedTotal: req.body.receivedTotal ?? req.body.totalRecebido,
-      reporterName: req.body.reporterName
-    });
-    const items = transferItemsForBling(result.lot);
-    const observacao = `Transferencia Etiquefacil ${result.lot.name} - conferencia total loja (${result.lot.totalReceived}/${result.lot.totalPlanned})`;
-    const queuedJob = await enqueueStockTransferSync({
-      userId: result.lot.userId,
-      lot: result.lot,
-      items,
-      observacao,
-      errorMessage: "Transferencia aceita fisicamente aguardando envio ao Bling.",
-      markLotSynced: true
-    });
-    scheduleBlingSyncQueue();
-    const transferResult = { ok: false, queued: true, status: "queued", jobId: queuedJob.id };
+      reporterName: req.body.reporterName,
+      observacaoFor: (lot) => `Transferencia Etiquefacil ${lot.name} - conferencia total loja (${lot.totalReceived}/${lot.totalPlanned})`
+    }, blingTransferDeps);
     const currentLot = await getPublicTransferLotDetail(req.params.transferLotId);
     res.json({ ...result, lot: currentLot, transfer: transferResult });
   } catch (error) {
@@ -1833,6 +1833,8 @@ app.post("/api/public/transfer-lots/:transferLotId/confirm-total", requirePublic
 app.post("/api/public/transfer-lots/:transferLotId/force-receive-scan", requirePublicTransferReceiveAllowed, async (req, res) => {
   let result = null;
   try {
+    const forceRefusal = bagForceReceiveRefusal(await getPublicTransferLotDetail(req.params.transferLotId));
+    if (forceRefusal) return res.status(400).json({ error: forceRefusal });
     const code = String(req.body.code || req.body.codigoMl || "").trim().toUpperCase();
     const reason = String(req.body.reason || req.body.descricao || "").trim();
     const wmsLocation = String(req.body.wmsLocation || req.body.posicaoWms || "").trim();
@@ -1878,6 +1880,26 @@ app.delete("/api/transfer-lots/:transferLotId/items/:itemId", requireAuth, requi
       quantidade: result.item?.quantidade || 0,
       reason
     });
+    if (result.removedLaudo) {
+      await recordOperatorActivity(req.session.user, "bag_remove_triage", {
+        transferLotId: req.params.transferLotId,
+        code: result.removedLaudo.code,
+        triageTransferLotId: result.removedLaudo.triageTransferLotId
+      });
+    }
+    res.json(result);
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+app.delete("/api/transfer-lots/:transferLotId", requireAuth, requireTransferAccess, async (req, res) => {
+  try {
+    const result = await deleteBag({ userId: workspaceUserId(req), transferLotId: req.params.transferLotId });
+    await recordOperatorActivity(req.session.user, "bag_delete", {
+      transferLotId: req.params.transferLotId,
+      restoredTriageTransferLotIds: result.restoredTriageTransferLotIds
+    });
     res.json(result);
   } catch (error) {
     sendError(res, error);
@@ -1903,7 +1925,7 @@ app.get("/api/transfer-lots/:transferLotId/qr.svg", requireAuth, requireTransfer
   try {
     const lot = await getTransferLotDetail(workspaceUserId(req), req.params.transferLotId);
     if (!lot) return res.status(404).json({ error: "Estrutura de transferencia nao encontrada." });
-    const url = `${req.protocol}://${req.get("host")}/transferencias/${encodeURIComponent(lot.id)}/loja`;
+    const url = `${req.protocol}://${req.get("host")}${transferQrPath(lot)}`;
     const svg = await QRCode.toString(url, { type: "svg", margin: 1, width: 240, errorCorrectionLevel: "M" });
     res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
     res.send(svg);
@@ -1953,6 +1975,8 @@ app.post("/api/transfer-lots/:transferLotId/bling/kit", requireAuth, requireTran
     const userId = workspaceUserId(req);
     const lot = await getTransferLotDetail(userId, req.params.transferLotId);
     if (!lot) return res.status(404).json({ error: "Agrupamento nao encontrado." });
+    const kitRefusal = bagManualBlingRefusal(lot, "kit");
+    if (kitRefusal) return res.status(400).json({ error: kitRefusal });
     const salePrice = Number(req.body.salePrice);
     if (!Number.isFinite(salePrice) || salePrice <= 0) return res.status(400).json({ error: "Informe um preco de venda maior que zero." });
     const integration = await getRequiredBlingCredentials(userId);
@@ -1970,57 +1994,50 @@ app.post("/api/transfer-lots/:transferLotId/bling/sync", requireAuth, requireTra
     const userId = workspaceUserId(req);
     const lot = await getTransferLotDetail(userId, req.params.transferLotId);
     if (!lot) return res.status(404).json({ error: "Estrutura de transferencia nao encontrada." });
-    if (!lot.items.length) throw new Error("Nenhum item bipado nesta estrutura.");
-    const items = transferItemsForBling(lot, { requireReceived: true });
-    if (!items.length) throw new Error("Nenhum item aceito fisicamente nesta estrutura.");
-    const integration = await getRequiredBlingCredentials(userId);
-    const result = await syncBlingStockTransfers({
-      integration,
-      items,
-      depositoOrigemName: lot.depositoOrigem,
-      depositoDestinoName: lot.depositoDestino,
-      observacao: `Transferencia Etiquefacil ${lot.name}`,
-      saveIntegration: (payload) => saveUserBlingIntegration(userId, payload)
-    });
-    await markTransferLotSynced(userId, lot.id);
-    res.json(result);
+    const syncRefusal = bagManualBlingRefusal(lot, "sync");
+    if (syncRefusal) return res.status(400).json({ error: syncRefusal });
+    const outcome = await syncTransferLotToBling({ userId, lot, user: req.session.user }, blingTransferDeps);
+    res.status(outcome.status).json(outcome.body);
   } catch (error) {
-    try {
-      const userId = workspaceUserId(req);
-      const lot = await getTransferLotDetail(userId, req.params.transferLotId);
-      const items = lot ? transferItemsForBling(lot, { requireReceived: true }) : [];
-      if (lot && items.length) {
-        await enqueueStockTransferSync({
-          userId,
-          lot,
-          items,
-          observacao: `Transferencia Etiquefacil ${lot.name}`,
-          errorMessage: error.message,
-          markLotSynced: true
-        });
-        return res.status(202).json({
-          ok: false,
-          queued: true,
-          error: `Estrutura de transferencia no Bling ficou na fila para tentar novamente: ${error.message}`,
-          lot
-        });
-      }
-    } catch (queueError) {
-      console.error("Falha ao enfileirar transferencia Bling:", queueError);
-    }
     sendError(res, error);
   }
 });
 
-function transferItemsForBling(lot, { requireReceived = false } = {}) {
-  const hasReceived = (lot.items || []).some((item) => Number(item.quantidadeConferida || 0) > 0);
-  return (lot.items || [])
-    .map((item) => ({
-      ...item,
-      quantidade: Number(requireReceived || hasReceived ? item.quantidadeConferida || 0 : item.quantidade || 0)
-    }))
-    .filter((item) => Number(item.quantidade || 0) > 0);
-}
+const blingTransferDeps = {
+  getRequiredBlingCredentials: (...args) => getRequiredBlingCredentials(...args),
+  syncBlingStockTransfers: (...args) => syncBlingStockTransfers(...args),
+  saveIntegration: (...args) => saveUserBlingIntegration(...args),
+  markTransferLotSynced: (...args) => markTransferLotSynced(...args),
+  enqueueStockTransferSync: (...args) => enqueueStockTransferSync(...args),
+  recordActivity: (...args) => recordOperatorActivity(...args),
+  transferItemsForBling: (...args) => transferItemsForBling(...args),
+  registerBagDispatch: (...args) => registerBagDispatch(...args),
+  getTransferLotDetail: (...args) => getTransferLotDetail(...args),
+  recordWorkspaceActivity: (...args) => recordWorkspaceActivity(...args),
+  confirmPublicTransferLotTotal: (...args) => confirmPublicTransferLotTotal(...args),
+  undoBagTotalConfirmation: (...args) => undoBagTotalConfirmation(...args),
+  scheduleBlingSyncQueue: () => scheduleBlingSyncQueue(),
+  receivePublicTransferLotScan: (...args) => receivePublicTransferLotScan(...args),
+  syncSingleReceivedTransferItem: (...args) => syncSingleReceivedTransferItem(...args),
+  undoPublicTransferLotScan: (...args) => undoPublicTransferLotScan(...args),
+  receiveTransferLotScan: (...args) => receiveTransferLotScan(...args)
+};
+
+app.post("/api/transfer-lots/:transferLotId/dispatch", requireAuth, requireTransferAccess, async (req, res) => {
+  try {
+    const result = await dispatchBagAndSync({
+      userId: workspaceUserId(req),
+      transferLotId: req.params.transferLotId,
+      auctionName: req.body?.auctionName,
+      carrierName: req.body?.carrierName,
+      dispatchedByUserId: req.session.user.id,
+      user: req.session.user
+    }, blingTransferDeps);
+    res.status(result.status).json(result.body);
+  } catch (error) {
+    sendError(res, error);
+  }
+});
 
 async function syncSingleReceivedTransferItem(lot, item, { observacao = "" } = {}) {
   if (!lot?.userId) throw new Error("Dono da estrutura nao encontrado para transferir no Bling.");
@@ -4567,7 +4584,7 @@ async function enqueueStockBalanceSync({ userId, lot, items, observacao, errorMe
   });
 }
 
-async function enqueueStockTransferSync({ userId, lot, items, observacao, errorMessage, markLotSynced = false }) {
+async function enqueueStockTransferSync({ userId, lot, items, observacao, errorMessage, markLotSynced = false, actorUserId = null }) {
   const transferKey = items.length === 1 && items[0]?.id ? items[0].id : "all";
   return enqueueBlingSyncJob({
     userId,
@@ -4581,7 +4598,8 @@ async function enqueueStockTransferSync({ userId, lot, items, observacao, errorM
       depositoOrigemName: lot.depositoOrigem,
       depositoDestinoName: lot.depositoDestino,
       observacao,
-      markLotSynced
+      markLotSynced,
+      ...(actorUserId ? { actorUserId } : {})
     },
     errorMessage
   });
@@ -5316,15 +5334,7 @@ async function processBlingSyncQueue() {
         }
 
         if (job.type === "stock_transfer") {
-          await syncBlingStockTransfers({
-            integration,
-            items: job.payload?.items || [],
-            depositoOrigemName: job.payload?.depositoOrigemName,
-            depositoDestinoName: job.payload?.depositoDestinoName,
-            observacao: job.payload?.observacao || "Transferencia pendente da fila Etiquefacil",
-            saveIntegration: (payload) => saveUserBlingIntegration(job.userId, payload)
-          });
-          if (job.payload?.transferLotId && job.payload?.markLotSynced) await markTransferLotSynced(job.userId, job.payload.transferLotId);
+          await runStockTransferJob({ job, integration }, blingTransferDeps);
           await markBlingSyncJobSucceeded(job.id);
           continue;
         }

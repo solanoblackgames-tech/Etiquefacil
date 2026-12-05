@@ -6204,6 +6204,24 @@ h3 {
   white-space: nowrap;
 }
 
+.transfer-qr-label.bag-qr-label {
+  grid-template-rows: 9mm 1fr;
+}
+
+.bag-label-title strong {
+  font-size: 19px;
+  font-weight: 900;
+  line-height: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bag-badge {
+  background: #e0f2fe;
+  color: #075985;
+}
+
 .transfer-qr-label img {
   align-self: start;
   height: 25.5mm;
@@ -9005,3 +9023,9 @@ h3 {
 .class-lot-mode > #diverseScanForm,
 .class-lot-mode > #diverseLabelOptions,
 .class-lot-mode > #diverseItems { display: none; }
+
+.bag-receive-lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin: 12px 0; }
+.bag-receive-list h3 { margin: 0 0 6px; font-size: 1rem; }
+.bag-receive-list ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.bag-receive-list li { display: flex; flex-wrap: wrap; gap: 8px; }
+.bag-receive-scan { margin: 12px 0; }
