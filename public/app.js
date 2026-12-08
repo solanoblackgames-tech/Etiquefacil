@@ -460,6 +460,8 @@ function bindEvents() {
   $("#diverseRzForm").addEventListener("submit", createDiverseRz);
   $("#diverseRzList").addEventListener("click", handleDiverseRzClick);
   $("#finishDiversePalletButton")?.addEventListener("click", finishDiversePallet);
+  $("#reopenDiversePalletButton")?.addEventListener("click", reopenDiversePallet);
+  $("#reprintDiversePalletLabelButton")?.addEventListener("click", reprintDiversePalletLabel);
   $("#diverseScanForm").addEventListener("submit", addDiverseItem);
   bindNoSheetSuggestionUploadForms();
   $("#generateCodigoMlButton").addEventListener("click", generateRandomCodigoMlForNoSheet);
@@ -1840,26 +1842,130 @@ async function showRzQrLabel(lot, codigoRz, name = codigoRz, { autoPrint = false
   if (autoPrint) setTimeout(printCurrentLabel, 180);
 }
 
-// Fecha o pallet ativo da bipagem sem planilha: abre o relatorio final (produtos, quantidade, custo, venda e
-// totais) para imprimir e deixa a tela sem pallet ativo, esperando a proxima BAG.
-function finishDiversePallet() {
+// ---- Pallet fechado (bipagem sem planilha) ----
+// O servidor grava o fechamento e recusa bipagem no pallet fechado (409 PALLET_CLOSED). A tela guarda os
+// fechamentos do lote so para mostrar o estado; quem manda e a trava do servidor.
+function palletClosureKey(lotId, codigoRz) {
+  return `${lotId}|${normalizeCode(codigoRz)}`;
+}
+
+function palletClosureFor(lotId, codigoRz) {
+  if (!lotId || !codigoRz) return null;
+  return (state.palletClosures || {})[palletClosureKey(lotId, codigoRz)] || null;
+}
+
+function setPalletClosure(lotId, codigoRz, closure) {
+  state.palletClosures ||= {};
+  const key = palletClosureKey(lotId, codigoRz);
+  if (closure) state.palletClosures[key] = closure;
+  else delete state.palletClosures[key];
+}
+
+async function loadPalletClosures(lotId) {
+  try {
+    const { closures = [], canReopen = false } = await api(`/api/lots/${encodeURIComponent(lotId)}/pallet-closures`);
+    state.palletClosures = Object.fromEntries(Object.entries(state.palletClosures || {}).filter(([key]) => !key.startsWith(`${lotId}|`)));
+    for (const closure of closures) setPalletClosure(lotId, closure.codigoRz, closure);
+    state.canReopenPallet = Boolean(canReopen);
+  } catch {
+    // Sem a lista a tela so nao mostra o estado; a trava do servidor continua valendo.
+    return;
+  }
+  if (state.selectedDiverseLotId === lotId) renderDiverseRzControls(state.selectedDiverseLot);
+}
+
+function notePalletClosed(closure) {
+  if (!closure?.lotId || !closure?.codigoRz) return;
+  setPalletClosure(closure.lotId, closure.codigoRz, closure);
+  if (state.selectedDiverseLotId === closure.lotId) renderDiverseRzControls(state.selectedDiverseLot);
+}
+
+function palletClosureText(closure) {
+  const when = closure?.closedAt
+    ? new Date(closure.closedAt).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "short" })
+    : "";
+  return `Fechado${when ? ` em ${when}` : ""}${closure?.closedByName ? ` por ${closure.closedByName}` : ""}`;
+}
+
+function palletReportUrl(lotId, codigoRz) {
+  return `/api/lots/${encodeURIComponent(lotId)}/rz/${encodeURIComponent(codigoRz)}/closing-report.pdf?t=${Date.now()}`;
+}
+
+// Fecha o pallet ativo (grava no servidor) e abre o relatorio final para imprimir. Pallet ja fechado: so reimprime.
+// A janela abre em branco no clique, antes do POST, para o navegador nao bloquear o pop-up.
+async function finishDiversePallet() {
   const lot = state.selectedDiverseLot;
   const codigoRz = state.selectedDiverseRz;
   if (!lot || !codigoRz) return;
   const name = rzDisplayName(lot.id, codigoRz);
-  if (!confirm(`Finalizar o Pallet ${name} e imprimir o relatorio?`)) return;
-  const url = `/api/lots/${encodeURIComponent(lot.id)}/rz/${encodeURIComponent(codigoRz)}/closing-report.pdf?t=${Date.now()}`;
   const message = $("#diverseScanMessage");
-  const opened = Boolean(window.open(url, "_blank"));
-  const scanView = isNoSheetScanPanelMounted();
-  setDiverseRz(null);
-  const next = scanView ? "Pode fechar esta aba e gerar o proximo Pallet no lote." : "Bipe a proxima BAG em Gerar Pallet.";
+  const alreadyClosed = Boolean(palletClosureFor(lot.id, codigoRz));
+  if (!alreadyClosed && !confirm(`Finalizar o Pallet ${name}? Depois de fechado ele nao aceita mais bipagem.`)) return;
+
+  const reportWindow = window.open("about:blank", "_blank");
+  if (reportWindow) {
+    reportWindow.document.write('<p style="font-family: Arial, sans-serif; padding: 16px;">Preparando relatorio...</p>');
+    reportWindow.document.close();
+  }
+  const button = $("#finishDiversePalletButton");
+  if (button) button.disabled = true;
+  if (!alreadyClosed) {
+    try {
+      const { closure } = await api(`/api/lots/${encodeURIComponent(lot.id)}/rz/${encodeURIComponent(codigoRz)}/close`, { method: "POST" });
+      setPalletClosure(lot.id, codigoRz, closure);
+    } catch (error) {
+      reportWindow?.close();
+      message.style.color = "";
+      message.textContent = error.message;
+      renderDiverseRzControls(lot);
+      return;
+    }
+  }
+
+  const url = palletReportUrl(lot.id, codigoRz);
+  let opened = false;
+  if (reportWindow && !reportWindow.closed) {
+    reportWindow.location.href = url;
+    reportWindow.focus?.();
+    opened = true;
+  }
+  renderDiverseRzControls(lot);
+  const next = isNoSheetScanPanelMounted() ? "Pode fechar esta aba e gerar o proximo Pallet no lote." : "Bipe a proxima BAG em Gerar Pallet.";
   // Pop-up bloqueado: o link abre o mesmo relatorio com um clique direto.
   const reportLink = `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">Abrir relatorio do Pallet ${escapeHtml(name)}</a>`;
+  const done = alreadyClosed ? "" : `Pallet ${escapeHtml(name)} fechado. `;
   message.style.color = "#0f766e";
   message.innerHTML = opened
-    ? `Pallet ${escapeHtml(name)} finalizado. Relatorio aberto para impressao. ${next} ${reportLink}`
-    : `Pallet ${escapeHtml(name)} finalizado. ${reportLink} para imprimir. ${next}`;
+    ? `${done}Relatorio aberto para impressao. ${alreadyClosed ? "" : next} ${reportLink}`
+    : `${done}${reportLink} para imprimir. ${alreadyClosed ? "" : next}`;
+}
+
+// Mesma etiqueta com QR que sai ao gerar o Pallet (aberto ou fechado).
+async function reprintDiversePalletLabel() {
+  const lot = state.selectedDiverseLot;
+  const codigoRz = state.selectedDiverseRz;
+  if (!lot || !codigoRz) return;
+  await showRzQrLabel(lot, codigoRz, rzDisplayName(lot.id, codigoRz), { autoPrint: true });
+}
+
+async function reopenDiversePallet() {
+  const lot = state.selectedDiverseLot;
+  const codigoRz = state.selectedDiverseRz;
+  if (!lot || !codigoRz || !palletClosureFor(lot.id, codigoRz)) return;
+  const name = rzDisplayName(lot.id, codigoRz);
+  if (!confirm(`Reabrir o Pallet ${name}? Ele volta a aceitar bipagem.`)) return;
+  const message = $("#diverseScanMessage");
+  try {
+    await api(`/api/lots/${encodeURIComponent(lot.id)}/rz/${encodeURIComponent(codigoRz)}/reopen`, { method: "POST" });
+    setPalletClosure(lot.id, codigoRz, null);
+    renderDiverseRzControls(lot);
+    message.style.color = "#0f766e";
+    message.textContent = `Pallet ${name} reaberto. Bipagem liberada.`;
+    $("#diverseScanForm input[name='codigoMl']")?.focus();
+  } catch (error) {
+    message.style.color = "";
+    message.textContent = error.message;
+  }
 }
 
 function handleDiverseRzClick(event) {
@@ -1884,7 +1990,11 @@ function renderDiverseLot(lot) {
   const rzs = diverseRzs(lot);
   const activeBelongsToThisLot = previousDiverseLotId === lot.id || !previousDiverseLotId;
   if (state.selectedDiverseRz && !activeBelongsToThisLot && !rzs.some((rz) => rz.codigoRz === state.selectedDiverseRz)) state.selectedDiverseRz = null;
-  if (!state.selectedDiverseRz) state.selectedDiverseRz = rzs[0]?.codigoRz || null;
+  if (!state.selectedDiverseRz) state.selectedDiverseRz = (rzs.find((rz) => !palletClosureFor(lot.id, rz.codigoRz)) || rzs[0])?.codigoRz || null;
+  if (state.palletClosuresLotId !== lot.id) {
+    state.palletClosuresLotId = lot.id;
+    loadPalletClosures(lot.id);
+  }
   mountDiversePanelForCurrentView();
   $("#diverseScanPanel").classList.remove("hidden");
   $("#diverseScanPanel").classList.toggle("class-lot-mode", Boolean(lot.classMode && state.user?.privateClassesAccess));
@@ -2043,23 +2153,34 @@ function renderDiverseRzControls(lot) {
   $("#diverseRzForm")?.classList.toggle("hidden", scanView);
   $("#diverseRzList")?.classList.toggle("hidden", scanView);
   $("#diverseNextRz").textContent = "Bipe o codigo fisico da BAG";
-  $("#diverseActiveRz").textContent = active ? `Pallet ativo: ${active}` : "Nenhum Pallet ativo";
-  $("#diverseScanForm input[name='codigoMl']").disabled = !active;
-  $("#diverseScanForm button[type='submit']").disabled = !active;
-  $("#generateCodigoMlButton").disabled = !active;
+  const closure = active ? palletClosureFor(lot?.id, active) : null;
+  const canScan = Boolean(active) && !closure;
+  $("#diverseActiveRz").textContent = active ? `${closure ? "Pallet fechado" : "Pallet ativo"}: ${active}` : "Nenhum Pallet ativo";
+  $("#diverseScanForm input[name='codigoMl']").disabled = !canScan;
+  $("#diverseScanForm button[type='submit']").disabled = !canScan;
+  $("#generateCodigoMlButton").disabled = !canScan;
   const finishButton = $("#finishDiversePalletButton");
-  if (finishButton) finishButton.disabled = !active;
+  if (finishButton) {
+    finishButton.disabled = !active;
+    finishButton.textContent = closure ? "Reimprimir relatorio" : "Finalizar pallet e imprimir relatorio";
+  }
+  $("#reopenDiversePalletButton")?.classList.toggle("hidden", !(closure && state.canReopenPallet));
+  const reprintLabelButton = $("#reprintDiversePalletLabelButton");
+  if (reprintLabelButton) reprintLabelButton.disabled = !active;
   const status = $("#diversePalletStatus");
   if (status) {
-    status.innerHTML = active
-      ? `<span>Pallet em producao</span><strong>${escapeHtml(active)}</strong>`
-      : `<span>Pallet em producao</span><strong>Nenhum Pallet ativo</strong>`;
+    status.innerHTML = !active
+      ? `<span>Pallet em producao</span><strong>Nenhum Pallet ativo</strong>`
+      : closure
+        ? `<span>Pallet fechado · ${escapeHtml(palletClosureText(closure))}</span><strong>${escapeHtml(active)}</strong>`
+        : `<span>Pallet em producao</span><strong>${escapeHtml(active)}</strong>`;
+    status.classList.toggle("closed", Boolean(closure));
     status.classList.toggle("hidden", !scanView);
   }
   $("#diverseRzList").innerHTML = diverseRzsWithActive(lot)
     .map((rz) => `
       <button type="button" class="${rz.codigoRz === active ? "active" : ""}" data-diverse-rz="${escapeHtml(rz.codigoRz)}">
-        ${escapeHtml(rzDisplayName(lot.id, rz.codigoRz))} <span>${rz.items}</span>
+        ${escapeHtml(rzDisplayName(lot.id, rz.codigoRz))} <span>${rz.items}</span>${palletClosureFor(lot?.id, rz.codigoRz) ? " <small>fechado</small>" : ""}
       </button>
     `)
     .join("");
@@ -14867,6 +14988,7 @@ async function api(url, options = {}) {
   }
   if (!response.ok) {
     if (response.status === 409 && payload.code === "SESSION_USER_CHANGED") handleSessionUserChanged(payload.error);
+    if (response.status === 409 && payload.code === "PALLET_CLOSED") notePalletClosed(payload.closure);
     const error = new Error(payload.error || "Erro inesperado.");
     error.code = payload.code;
     error.status = response.status;

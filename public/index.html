@@ -239,7 +239,11 @@
                 <strong id="diverseActiveRz">Nenhum Pallet ativo</strong>
               </form>
               <div id="diversePalletStatus" class="diverse-pallet-status hidden"></div>
-              <button type="button" id="finishDiversePalletButton" class="ghost" disabled>Finalizar pallet e imprimir relatorio</button>
+              <div class="diverse-pallet-actions">
+                <button type="button" id="finishDiversePalletButton" class="ghost" disabled>Finalizar pallet e imprimir relatorio</button>
+                <button type="button" id="reprintDiversePalletLabelButton" class="ghost" disabled>Reimprimir etiqueta do pallet</button>
+                <button type="button" id="reopenDiversePalletButton" class="ghost hidden">Reabrir pallet</button>
+              </div>
               <div id="diverseRzList" class="diverse-rz-list"></div>
               <form id="diverseScanForm" class="search-bar">
                 <input name="codigoMl" placeholder="Bipe ou digite o Codigo ML" autocomplete="off" required />

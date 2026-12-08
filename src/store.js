@@ -100,7 +100,8 @@ const emptyDb = () => ({
   catalogRejectedRequests: [],
   noSheetSuggestions: [],
   triageItems: [],
-  triageEvents: []
+  triageEvents: [],
+  palletClosures: []
 });
 
 const CONFERENCE_FIELD_DEFAULTS = Object.freeze({
@@ -4088,6 +4089,108 @@ export async function getUserLotDetail(userId, lotId) {
   const db = await readDb();
   const lot = getUserLotFromDb(db, userId, lotId);
   return lot ? summarizeLot(db, lot, true) : null;
+}
+
+// ---- Pallet fechado (bipagem sem planilha) ----
+// Fechar grava quem e quando; o pallet fechado nao aceita mais bipagem ate o dono/admin reabrir.
+// A tabela nasce no primeiro uso (nao depende do PG_AUTO_MIGRATE).
+let palletClosuresTableReady = null;
+
+function ensurePalletClosuresTablePg() {
+  if (!palletClosuresTableReady) {
+    palletClosuresTableReady = query(`
+      create table if not exists pallet_closures (
+        lot_id text not null,
+        codigo_rz text not null,
+        closed_at timestamptz not null default now(),
+        closed_by_user_id text,
+        closed_by_name text not null default '',
+        primary key (lot_id, codigo_rz)
+      )
+    `).catch((error) => {
+      palletClosuresTableReady = null;
+      throw error;
+    });
+  }
+  return palletClosuresTableReady;
+}
+
+function palletClosureFromRow(row) {
+  if (!row) return null;
+  return {
+    lotId: row.lot_id,
+    codigoRz: row.codigo_rz,
+    closedAt: row.closed_at instanceof Date ? row.closed_at.toISOString() : row.closed_at,
+    closedByUserId: row.closed_by_user_id || null,
+    closedByName: row.closed_by_name || ""
+  };
+}
+
+export async function listPalletClosures(lotId) {
+  await ensureStore();
+  if (hasPostgres()) {
+    await ensurePalletClosuresTablePg();
+    const result = await query("select * from pallet_closures where lot_id = $1 order by codigo_rz", [String(lotId)]);
+    return result.rows.map(palletClosureFromRow);
+  }
+  const db = await readDb();
+  return (db.palletClosures || []).filter((closure) => closure.lotId === String(lotId));
+}
+
+export async function getPalletClosure(lotId, codigoRz) {
+  const code = normalizeCode(codigoRz);
+  if (!code) return null;
+  await ensureStore();
+  if (hasPostgres()) {
+    await ensurePalletClosuresTablePg();
+    const result = await query("select * from pallet_closures where lot_id = $1 and codigo_rz = $2", [String(lotId), code]);
+    return palletClosureFromRow(result.rows[0]);
+  }
+  const db = await readDb();
+  return (db.palletClosures || []).find((closure) => closure.lotId === String(lotId) && closure.codigoRz === code) || null;
+}
+
+// Fechar de novo um pallet ja fechado mantem o primeiro registro.
+export async function closePallet({ lotId, codigoRz, userId = null, userName = "" }) {
+  const code = normalizeCode(codigoRz);
+  if (!code) throw new Error("Informe o Pallet.");
+  await ensureStore();
+  if (hasPostgres()) {
+    await ensurePalletClosuresTablePg();
+    await query(
+      `insert into pallet_closures (lot_id, codigo_rz, closed_at, closed_by_user_id, closed_by_name)
+       values ($1, $2, now(), $3, $4)
+       on conflict (lot_id, codigo_rz) do nothing`,
+      [String(lotId), code, userId, String(userName || "")]
+    );
+    return getPalletClosure(lotId, code);
+  }
+  const db = await readDb();
+  db.palletClosures ||= [];
+  let closure = db.palletClosures.find((item) => item.lotId === String(lotId) && item.codigoRz === code);
+  if (!closure) {
+    closure = { lotId: String(lotId), codigoRz: code, closedAt: new Date().toISOString(), closedByUserId: userId, closedByName: String(userName || "") };
+    db.palletClosures.push(closure);
+    await writeDb(db);
+  }
+  return closure;
+}
+
+export async function reopenPallet({ lotId, codigoRz }) {
+  const code = normalizeCode(codigoRz);
+  if (!code) throw new Error("Informe o Pallet.");
+  await ensureStore();
+  if (hasPostgres()) {
+    await ensurePalletClosuresTablePg();
+    const result = await query("delete from pallet_closures where lot_id = $1 and codigo_rz = $2", [String(lotId), code]);
+    return result.rowCount > 0;
+  }
+  const db = await readDb();
+  const before = (db.palletClosures || []).length;
+  db.palletClosures = (db.palletClosures || []).filter((item) => !(item.lotId === String(lotId) && item.codigoRz === code));
+  if (db.palletClosures.length === before) return false;
+  await writeDb(db);
+  return true;
 }
 
 async function getUserLotRzDetail(userId, lotId, codigoRz) {

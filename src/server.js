@@ -166,6 +166,10 @@ import {
   lookupTriageProduct,
   recordOperatorActivity,
   recordWorkspaceActivity,
+  listPalletClosures,
+  getPalletClosure,
+  closePallet,
+  reopenPallet,
   receivePublicTransferLotScan,
   receiveTransferLotScan,
   registerBagDispatch,
@@ -3085,7 +3089,7 @@ app.post("/api/lots/:lotId/rz/:codigoRz/stock-exit/sync-one", requireAuth, async
   }
 });
 
-app.post("/api/lots/:lotId/rz/:codigoRz/scan", requireAuth, async (req, res) => {
+app.post("/api/lots/:lotId/rz/:codigoRz/scan", requireAuth, requireOpenPallet, async (req, res) => {
   try {
     const userId = workspaceUserId(req);
     const codigoMl = String(req.body.codigoMl || "").trim().toUpperCase();
@@ -3102,7 +3106,7 @@ app.post("/api/lots/:lotId/rz/:codigoRz/scan", requireAuth, async (req, res) => 
   }
 });
 
-app.post("/api/lots/:lotId/rz/:codigoRz/items/:itemId/increment", requireAuth, async (req, res) => {
+app.post("/api/lots/:lotId/rz/:codigoRz/items/:itemId/increment", requireAuth, requireOpenPallet, async (req, res) => {
   try {
     const userId = workspaceUserId(req);
     const result = await incrementLotRzItemScan({
@@ -3135,7 +3139,7 @@ app.post("/api/lots/:lotId/rz/:codigoRz/items/:itemId/increment", requireAuth, a
   }
 });
 
-app.post("/api/lots/:lotId/rz/:codigoRz/scan/decrement", requireAuth, async (req, res) => {
+app.post("/api/lots/:lotId/rz/:codigoRz/scan/decrement", requireAuth, requireOpenPallet, async (req, res) => {
   try {
     const codigoMl = String(req.body.codigoMl || "").trim().toUpperCase();
     if (!codigoMl) throw new Error("Informe o SKU da etiqueta ou Codigo ML para diminuir.");
@@ -3147,7 +3151,7 @@ app.post("/api/lots/:lotId/rz/:codigoRz/scan/decrement", requireAuth, async (req
   }
 });
 
-app.post("/api/lots/:lotId/rz/:codigoRz/items/decrement-quantity", requireAuth, async (req, res) => {
+app.post("/api/lots/:lotId/rz/:codigoRz/items/decrement-quantity", requireAuth, requireOpenPallet, async (req, res) => {
   try {
     const codigoMl = String(req.body.codigoMl || "").trim().toUpperCase();
     if (!codigoMl) throw new Error("Informe o SKU da etiqueta ou Codigo ML para diminuir.");
@@ -3159,7 +3163,7 @@ app.post("/api/lots/:lotId/rz/:codigoRz/items/decrement-quantity", requireAuth, 
   }
 });
 
-app.delete("/api/lots/:lotId/rz/:codigoRz/items/:itemId", requireAuth, async (req, res) => {
+app.delete("/api/lots/:lotId/rz/:codigoRz/items/:itemId", requireAuth, requireOpenPallet, async (req, res) => {
   try {
     const result = await deleteLotRzItem({
       userId: workspaceUserId(req),
@@ -3180,7 +3184,7 @@ app.delete("/api/lots/:lotId/rz/:codigoRz/items/:itemId", requireAuth, async (re
   }
 });
 
-app.post("/api/lots/:lotId/rz/:codigoRz/external-excess", requireAuth, async (req, res) => {
+app.post("/api/lots/:lotId/rz/:codigoRz/external-excess", requireAuth, requireOpenPallet, async (req, res) => {
   try {
     const userId = workspaceUserId(req);
     const codigoMl = String(req.body.codigoMl || "").trim().toUpperCase();
@@ -3211,7 +3215,7 @@ app.post("/api/lots/:lotId/rz/:codigoRz/external-excess", requireAuth, async (re
   }
 });
 
-app.post("/api/lots/:lotId/rz/:codigoRz/external-excess/manual", requireAuth, async (req, res) => {
+app.post("/api/lots/:lotId/rz/:codigoRz/external-excess/manual", requireAuth, requireOpenPallet, async (req, res) => {
   try {
     const userId = workspaceUserId(req);
     const codigoMl = String(req.body.codigoMl || "").trim().toUpperCase();
@@ -3243,7 +3247,7 @@ app.post("/api/lots/:lotId/rz/:codigoRz/external-excess/manual", requireAuth, as
   }
 });
 
-app.delete("/api/lots/:lotId/rz/:codigoRz/external-excess", requireAuth, async (req, res) => {
+app.delete("/api/lots/:lotId/rz/:codigoRz/external-excess", requireAuth, requireOpenPallet, async (req, res) => {
   try {
     const userId = workspaceUserId(req);
     const codigoMl = String(req.body.codigoMl || "").trim().toUpperCase();
@@ -3291,7 +3295,7 @@ app.post("/api/lots/:lotId/sku-reservations/ensure-active", requireAuth, async (
   }
 });
 
-app.post("/api/lots/:lotId/diverse-items", requireAuth, async (req, res) => {
+app.post("/api/lots/:lotId/diverse-items", requireAuth, requireOpenPallet, async (req, res) => {
   try {
     const userId = workspaceUserId(req);
     const codigoMl = String(req.body.codigoMl || "").trim().toUpperCase();
@@ -3401,6 +3405,48 @@ app.get("/api/lots/:lotId/rz/:codigoRz/pallet/:format", requireAuth, requireOwne
   }
 });
 
+app.get("/api/lots/:lotId/pallet-closures", requireAuth, async (req, res) => {
+  try {
+    const lot = await getUserLotDetail(workspaceUserId(req), req.params.lotId);
+    if (!lot) return res.status(404).json({ error: "Lote nao encontrado." });
+    res.json({ closures: await listPalletClosures(lot.id), canReopen: canReopenPallet(req) });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// Fechar e idempotente: fechar de novo devolve o fechamento original.
+app.post("/api/lots/:lotId/rz/:codigoRz/close", requireAuth, async (req, res) => {
+  try {
+    const lot = await getUserLotDetail(workspaceUserId(req), req.params.lotId);
+    if (!lot) return res.status(404).json({ error: "Lote nao encontrado." });
+    if (!buildPalletClosingReport(lot, req.params.codigoRz)) return res.status(404).json({ error: "Pallet nao encontrado neste lote." });
+    const closure = await closePallet({
+      lotId: lot.id,
+      codigoRz: req.params.codigoRz,
+      userId: req.session.user?.id || null,
+      userName: req.session.user?.name || ""
+    });
+    await recordOperatorActivity(req.session.user, "close_pallet", { lotId: lot.id, codigoRz: closure.codigoRz });
+    res.json({ closure });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+app.post("/api/lots/:lotId/rz/:codigoRz/reopen", requireAuth, async (req, res) => {
+  try {
+    if (!canReopenPallet(req)) return res.status(403).json({ error: "Somente o usuario principal ou um administrador da conta pode reabrir o Pallet." });
+    const lot = await getUserLotDetail(workspaceUserId(req), req.params.lotId);
+    if (!lot) return res.status(404).json({ error: "Lote nao encontrado." });
+    const reopened = await reopenPallet({ lotId: lot.id, codigoRz: req.params.codigoRz });
+    await recordOperatorActivity(req.session.user, "reopen_pallet", { lotId: lot.id, codigoRz: String(req.params.codigoRz || "").trim().toUpperCase() });
+    res.json({ reopened });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
 // Relatorio de fechamento do pallet (bipagem sem planilha): produtos, quantidade bipada, custo, venda e totais.
 // Aberto a qualquer usuario do workspace: e a impressao final de quem fecha o pallet para o stretch.
 app.get("/api/lots/:lotId/rz/:codigoRz/closing-report.pdf", requireAuth, async (req, res) => {
@@ -3411,8 +3457,14 @@ app.get("/api/lots/:lotId/rz/:codigoRz/closing-report.pdf", requireAuth, async (
     const report = buildPalletClosingReport(lot, req.params.codigoRz);
     if (!report) return res.status(404).json({ error: "Pallet nao encontrado neste lote." });
 
+    // Pallet fechado: quem e quando vem do fechamento gravado (reimprimir sai igual). Aberto: previa com a hora atual.
+    const closure = await getPalletClosure(lot.id, report.codigoRz);
     await recordOperatorActivity(req.session.user, "pallet_closing_report", { lotId: lot.id, codigoRz: report.codigoRz });
-    const buffer = await buildPalletClosingPdf(report, { closedBy: req.session.user?.name || "", generatedAt: new Date() });
+    const buffer = await buildPalletClosingPdf(report, {
+      closedBy: closure ? closure.closedByName : req.session.user?.name || "",
+      closedAt: closure ? new Date(closure.closedAt) : null,
+      generatedAt: new Date()
+    });
     const fileBase = `${safeFileName(lot.prefixoSku)}-${safeFileName(report.codigoRz)}-fechamento`;
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Content-Disposition", `inline; filename="${fileBase}.pdf"`);
@@ -3532,6 +3584,31 @@ function requireOwner(req, res, next) {
   const role = req.session.user?.role || (req.session.user?.parentUserId ? "operator" : "owner");
   if (role !== "owner" && !(role === "account_admin" && req.path.startsWith("/api/operators"))) return res.status(403).json({ error: "Acesso restrito ao usuario principal." });
   next();
+}
+
+// Pallet fechado nao aceita bipagem, ajuste de quantidade nem exclusao de item ate ser reaberto.
+// O Pallet vem da URL (:codigoRz) ou do corpo (bipagem sem planilha).
+// Erro ao consultar o fechamento deixa passar: a trava nova nunca pode parar a bipagem de todos os lotes.
+async function requireOpenPallet(req, res, next) {
+  let closure = null;
+  try {
+    const codigoRz = req.params.codigoRz || req.body?.codigoRz;
+    closure = codigoRz ? await getPalletClosure(req.params.lotId, codigoRz) : null;
+  } catch (error) {
+    console.error("Falha ao consultar pallet fechado (bipagem segue liberada):", error);
+    return next();
+  }
+  if (!closure) return next();
+  res.status(409).json({
+    code: "PALLET_CLOSED",
+    closure,
+    error: `Pallet ${closure.codigoRz} foi fechado${closure.closedByName ? ` por ${closure.closedByName}` : ""}. Peca para o responsavel reabrir antes de bipar.`
+  });
+}
+
+function canReopenPallet(req) {
+  const role = req.session.user?.role || (req.session.user?.parentUserId ? "operator" : "owner");
+  return ["owner", "account_admin"].includes(role);
 }
 
 function requireOwnerFeature(featureKey, message) {
@@ -5199,7 +5276,7 @@ function formatDateTimeBrasilia(date) {
   });
 }
 
-function buildPalletClosingPdf(report, { closedBy = "", generatedAt = new Date() } = {}) {
+function buildPalletClosingPdf(report, { closedBy = "", closedAt = null, generatedAt = new Date() } = {}) {
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: "A4", margin: 36, info: { Title: `Fechamento ${report.codigoRz}` } });
     const chunks = [];
@@ -5224,11 +5301,17 @@ function buildPalletClosingPdf(report, { closedBy = "", generatedAt = new Date()
     y += 28;
     doc.font("Helvetica-Bold").fontSize(13).fillColor("#111827").text(`Pallet ${report.codigoRz}`, left, y);
     y += 18;
-    const meta = [
-      ["Lote", report.lot.nomeArquivo || "-"],
-      ["Fechado por", closedBy || "-"],
-      ["Fechado em", formatDateTimeBrasilia(generatedAt)]
-    ];
+    const meta = closedAt
+      ? [
+        ["Lote", report.lot.nomeArquivo || "-"],
+        ["Fechado por", closedBy || "-"],
+        ["Fechado em", formatDateTimeBrasilia(closedAt)]
+      ]
+      : [
+        ["Lote", report.lot.nomeArquivo || "-"],
+        ["Situacao", "Pallet ainda aberto (previa)"],
+        ["Gerado por", closedBy || "-"]
+      ];
     for (const [label, value] of meta) {
       doc.font("Helvetica-Bold").fontSize(9).fillColor("#374151").text(`${label}: `, left, y, { continued: true });
       doc.font("Helvetica").text(clip(String(value), 140), { width: right - left - 10 });
