@@ -4422,6 +4422,28 @@ h3 {
   overflow-wrap: anywhere;
 }
 
+.diverse-pallet-status.closed {
+  background: #fef3c7;
+  border-color: #b45309;
+  color: #92400e;
+}
+
+.diverse-pallet-status.closed span {
+  color: #92400e;
+}
+
+.diverse-pallet-status.closed strong {
+  flex-shrink: 0;
+  overflow-wrap: normal;
+}
+
+.diverse-pallet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+
 .diverse-rz-list {
   display: flex;
   flex-wrap: wrap;
