@@ -3401,6 +3401,27 @@ app.get("/api/lots/:lotId/rz/:codigoRz/pallet/:format", requireAuth, requireOwne
   }
 });
 
+// Relatorio de fechamento do pallet (bipagem sem planilha): produtos, quantidade bipada, custo, venda e totais.
+// Aberto a qualquer usuario do workspace: e a impressao final de quem fecha o pallet para o stretch.
+app.get("/api/lots/:lotId/rz/:codigoRz/closing-report.pdf", requireAuth, async (req, res) => {
+  try {
+    const lot = await getUserLotDetail(workspaceUserId(req), req.params.lotId);
+    if (!lot) return res.status(404).json({ error: "Lote nao encontrado." });
+
+    const report = buildPalletClosingReport(lot, req.params.codigoRz);
+    if (!report) return res.status(404).json({ error: "Pallet nao encontrado neste lote." });
+
+    await recordOperatorActivity(req.session.user, "pallet_closing_report", { lotId: lot.id, codigoRz: report.codigoRz });
+    const buffer = await buildPalletClosingPdf(report, { closedBy: req.session.user?.name || "", generatedAt: new Date() });
+    const fileBase = `${safeFileName(lot.prefixoSku)}-${safeFileName(report.codigoRz)}-fechamento`;
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="${fileBase}.pdf"`);
+    res.send(buffer);
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
 app.get("/api/search", requireAuth, async (req, res) => {
   const search = String(req.query.q || req.query.codigoMl || "").trim();
   if (search) await recordOperatorActivity(req.session.user, "search_ml", { codigoMl: search.toUpperCase(), query: search });
@@ -5120,6 +5141,169 @@ function buildPalletPdf(pallet) {
     }
 
     document.end();
+  });
+}
+
+// Itens do pallet com quantidade bipada (qtdConferida), custo e venda unitarios e totais da linha.
+// Custo ou venda zerados contam como "sem valor" e ficam fora do total correspondente.
+function buildPalletClosingReport(lot, codigoRz) {
+  const code = String(codigoRz || "").trim().toUpperCase();
+  if (!code) return null;
+  const rzItems = (lot.items || []).filter((item) => String(item.codigoRz || "").trim().toUpperCase() === code);
+  const knownRz = rzItems.length > 0 || (lot.rzs || []).some((rz) => String(rz.codigoRz || "").trim().toUpperCase() === code);
+  if (!knownRz) return null;
+
+  const rows = rzItems
+    .filter((item) => Number(item.qtdConferida || 0) > 0)
+    .map((item) => {
+      const product = item.product || {};
+      const qty = Number(item.qtdConferida || 0);
+      const unitCost = Number(product.precoCusto || 0) > 0 ? Number(product.precoCusto) : null;
+      const unitSale = Number(product.valorUnit || 0) > 0 ? Number(product.valorUnit) : null;
+      return {
+        sku: product.sku || "",
+        codigoMl: product.codigoMl || "",
+        descricao: product.descricao || "",
+        qty,
+        unitCost,
+        unitSale,
+        totalCost: unitCost === null ? null : roundCents(unitCost * qty),
+        totalSale: unitSale === null ? null : roundCents(unitSale * qty)
+      };
+    })
+    .sort((a, b) => a.sku.localeCompare(b.sku, "pt-BR", { numeric: true }));
+
+  const totals = {
+    itemCount: rows.length,
+    unitCount: rows.reduce((sum, row) => sum + row.qty, 0),
+    itemsWithCost: rows.filter((row) => row.unitCost !== null).length,
+    itemsWithSale: rows.filter((row) => row.unitSale !== null).length,
+    totalCost: roundCents(rows.reduce((sum, row) => sum + (row.totalCost || 0), 0)),
+    totalSale: roundCents(rows.reduce((sum, row) => sum + (row.totalSale || 0), 0))
+  };
+  return { lot, codigoRz: rzItems[0]?.codigoRz || code, rows, totals };
+}
+
+function roundCents(value) {
+  return Math.round(Number(value || 0) * 100) / 100;
+}
+
+function formatDateTimeBrasilia(date) {
+  return new Date(date).toLocaleString("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+
+function buildPalletClosingPdf(report, { closedBy = "", generatedAt = new Date() } = {}) {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({ size: "A4", margin: 36, info: { Title: `Fechamento ${report.codigoRz}` } });
+    const chunks = [];
+    doc.on("data", (chunk) => chunks.push(chunk));
+    doc.on("end", () => resolve(Buffer.concat(chunks)));
+    doc.on("error", reject);
+
+    const clip = (value, max) => (value.length <= max ? value : `${value.slice(0, max - 3)}...`);
+    const money = (value) => (value === null ? "-" : formatCurrency(value));
+    const left = 36;
+    const right = doc.page.width - 36;
+    const pageBottom = () => doc.page.height - doc.page.margins.bottom;
+    let y = doc.page.margins.top;
+    const ensureSpace = (height, redrawHeader) => {
+      if (y + height <= pageBottom()) return;
+      doc.addPage();
+      y = doc.page.margins.top;
+      redrawHeader?.();
+    };
+
+    doc.font("Helvetica-Bold").fontSize(18).fillColor("#14532d").text("Relatorio de fechamento do pallet", left, y);
+    y += 28;
+    doc.font("Helvetica-Bold").fontSize(13).fillColor("#111827").text(`Pallet ${report.codigoRz}`, left, y);
+    y += 18;
+    const meta = [
+      ["Lote", report.lot.nomeArquivo || "-"],
+      ["Fechado por", closedBy || "-"],
+      ["Fechado em", formatDateTimeBrasilia(generatedAt)]
+    ];
+    for (const [label, value] of meta) {
+      doc.font("Helvetica-Bold").fontSize(9).fillColor("#374151").text(`${label}: `, left, y, { continued: true });
+      doc.font("Helvetica").text(clip(String(value), 140), { width: right - left - 10 });
+      y = doc.y + 2;
+    }
+    y += 10;
+
+    const col = {
+      sku: { x: 36, w: 60 },
+      ml: { x: 98, w: 62 },
+      desc: { x: 162, w: 150 },
+      qty: { x: 314, w: 26 },
+      cost: { x: 342, w: 52 },
+      sale: { x: 396, w: 52 },
+      totalCost: { x: 450, w: 54 },
+      totalSale: { x: 506, w: 53 }
+    };
+    const drawHeader = () => {
+      doc.font("Helvetica-Bold").fontSize(7).fillColor("#374151");
+      doc.text("SKU", col.sku.x, y, { width: col.sku.w });
+      doc.text("Codigo ML", col.ml.x, y, { width: col.ml.w });
+      doc.text("Descricao", col.desc.x, y, { width: col.desc.w });
+      doc.text("Qtd", col.qty.x, y, { width: col.qty.w, align: "right" });
+      doc.text("Custo unit.", col.cost.x, y, { width: col.cost.w, align: "right" });
+      doc.text("Venda unit.", col.sale.x, y, { width: col.sale.w, align: "right" });
+      doc.text("Total custo", col.totalCost.x, y, { width: col.totalCost.w, align: "right" });
+      doc.text("Total venda", col.totalSale.x, y, { width: col.totalSale.w, align: "right" });
+      y += 12;
+      doc.moveTo(left, y - 2).lineTo(right, y - 2).lineWidth(0.5).strokeColor("#9ca3af").stroke();
+    };
+
+    drawHeader();
+    if (!report.rows.length) {
+      doc.font("Helvetica-Oblique").fontSize(8).fillColor("#6b7280").text("Nenhum produto bipado neste pallet.", left, y);
+      y += 18;
+    }
+    for (const row of report.rows) {
+      doc.font("Helvetica").fontSize(8);
+      const desc = clip(row.descricao, 110);
+      const rowHeight = Math.max(16, doc.heightOfString(desc, { width: col.desc.w }) + 6);
+      ensureSpace(rowHeight + 4, drawHeader);
+      doc.font("Helvetica").fontSize(8).fillColor("#111827");
+      doc.text(clip(row.sku, 16), col.sku.x, y, { width: col.sku.w });
+      doc.text(clip(row.codigoMl, 16), col.ml.x, y, { width: col.ml.w });
+      doc.text(desc, col.desc.x, y, { width: col.desc.w });
+      doc.text(String(row.qty), col.qty.x, y, { width: col.qty.w, align: "right" });
+      doc.text(money(row.unitCost), col.cost.x, y, { width: col.cost.w, align: "right" });
+      doc.text(money(row.unitSale), col.sale.x, y, { width: col.sale.w, align: "right" });
+      doc.text(money(row.totalCost), col.totalCost.x, y, { width: col.totalCost.w, align: "right" });
+      doc.text(money(row.totalSale), col.totalSale.x, y, { width: col.totalSale.w, align: "right" });
+      y += rowHeight;
+    }
+
+    const { totals } = report;
+    ensureSpace(100);
+    y += 6;
+    doc.moveTo(left, y).lineTo(right, y).lineWidth(1).strokeColor("#14532d").stroke();
+    y += 8;
+    const totalLine = (label, value, bold = false) => {
+      doc.font(bold ? "Helvetica-Bold" : "Helvetica").fontSize(9).fillColor("#111827");
+      doc.text(label, left, y, { width: 330 });
+      doc.text(value, 370, y, { width: right - 370, align: "right" });
+      y += 14;
+    };
+    totalLine("Itens (linhas) / Unidades", `${totals.itemCount} / ${totals.unitCount}`);
+    const withoutCost = totals.itemCount - totals.itemsWithCost;
+    const withoutSale = totals.itemCount - totals.itemsWithSale;
+    if (withoutCost > 0) totalLine(`${withoutCost} ${withoutCost === 1 ? "item sem custo" : "itens sem custo"} (fora do custo total)`, "-");
+    if (withoutSale > 0) totalLine(`${withoutSale} ${withoutSale === 1 ? "item sem preco de venda" : "itens sem preco de venda"} (fora da venda total)`, "-");
+    totalLine("Custo total", formatCurrency(totals.totalCost), true);
+    totalLine("Venda total", formatCurrency(totals.totalSale), true);
+    y += 4;
+    doc.font("Helvetica").fontSize(7).fillColor("#6b7280").text(`Documento interno. Gerado em ${formatDateTimeBrasilia(generatedAt)}`, left, y);
+
+    doc.end();
   });
 }
 

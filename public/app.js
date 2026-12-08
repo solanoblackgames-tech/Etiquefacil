@@ -459,6 +459,7 @@ function bindEvents() {
   $("#diverseLotForm")?.addEventListener("submit", createDiverseLot);
   $("#diverseRzForm").addEventListener("submit", createDiverseRz);
   $("#diverseRzList").addEventListener("click", handleDiverseRzClick);
+  $("#finishDiversePalletButton")?.addEventListener("click", finishDiversePallet);
   $("#diverseScanForm").addEventListener("submit", addDiverseItem);
   bindNoSheetSuggestionUploadForms();
   $("#generateCodigoMlButton").addEventListener("click", generateRandomCodigoMlForNoSheet);
@@ -1839,6 +1840,28 @@ async function showRzQrLabel(lot, codigoRz, name = codigoRz, { autoPrint = false
   if (autoPrint) setTimeout(printCurrentLabel, 180);
 }
 
+// Fecha o pallet ativo da bipagem sem planilha: abre o relatorio final (produtos, quantidade, custo, venda e
+// totais) para imprimir e deixa a tela sem pallet ativo, esperando a proxima BAG.
+function finishDiversePallet() {
+  const lot = state.selectedDiverseLot;
+  const codigoRz = state.selectedDiverseRz;
+  if (!lot || !codigoRz) return;
+  const name = rzDisplayName(lot.id, codigoRz);
+  if (!confirm(`Finalizar o Pallet ${name} e imprimir o relatorio?`)) return;
+  const url = `/api/lots/${encodeURIComponent(lot.id)}/rz/${encodeURIComponent(codigoRz)}/closing-report.pdf?t=${Date.now()}`;
+  const message = $("#diverseScanMessage");
+  const opened = Boolean(window.open(url, "_blank"));
+  const scanView = isNoSheetScanPanelMounted();
+  setDiverseRz(null);
+  const next = scanView ? "Pode fechar esta aba e gerar o proximo Pallet no lote." : "Bipe a proxima BAG em Gerar Pallet.";
+  // Pop-up bloqueado: o link abre o mesmo relatorio com um clique direto.
+  const reportLink = `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">Abrir relatorio do Pallet ${escapeHtml(name)}</a>`;
+  message.style.color = "#0f766e";
+  message.innerHTML = opened
+    ? `Pallet ${escapeHtml(name)} finalizado. Relatorio aberto para impressao. ${next} ${reportLink}`
+    : `Pallet ${escapeHtml(name)} finalizado. ${reportLink} para imprimir. ${next}`;
+}
+
 function handleDiverseRzClick(event) {
   const button = event.target.closest("[data-diverse-rz]");
   if (!button) return;
@@ -2024,6 +2047,8 @@ function renderDiverseRzControls(lot) {
   $("#diverseScanForm input[name='codigoMl']").disabled = !active;
   $("#diverseScanForm button[type='submit']").disabled = !active;
   $("#generateCodigoMlButton").disabled = !active;
+  const finishButton = $("#finishDiversePalletButton");
+  if (finishButton) finishButton.disabled = !active;
   const status = $("#diversePalletStatus");
   if (status) {
     status.innerHTML = active
