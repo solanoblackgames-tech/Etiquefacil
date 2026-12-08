@@ -6796,6 +6796,78 @@ export async function getUserProductWithLot(userId, productId) {
   return product && lot ? { product, lot } : null;
 }
 
+// Categoria que este produto ja tem em outro cadastro da mesma conta: mesmo Codigo ML em outro lote,
+// depois o catalogo aprovado, depois a mesma descricao. Nunca olha produtos de outras contas.
+export async function findKnownProductCategory(userId, { productId = "", codigoMl = "", descricao = "" } = {}) {
+  await ensureStore();
+  const code = String(codigoMl || "").trim().toUpperCase();
+  const description = String(descricao || "").trim().toLowerCase();
+  const pick = (row, source) => (row && String(row.categoria || "").trim()
+    ? { categoria: String(row.categoria).trim(), subcategoria: String(row.subcategoria || "").trim(), ncm: String(row.ncm || "").trim(), source }
+    : null);
+
+  if (hasPostgres()) {
+    if (code) {
+      const sameCode = await query(
+        `
+          select p.categoria, p.subcategoria, p.ncm
+          from products p
+          join lots l on l.id = p.lot_id
+          where l.user_id = $1
+            and p.id::text <> $2
+            and upper(trim(p.codigo_ml)) = $3
+            and trim(coalesce(p.categoria, '')) <> ''
+          order by p.created_at desc
+          limit 1
+        `,
+        [userId, String(productId || ""), code]
+      );
+      const found = pick(sameCode.rows[0], "mesmo_codigo");
+      if (found) return found;
+      const catalog = await query(
+        "select categoria, subcategoria, ncm from catalog_products where upper(trim(codigo_ml)) = $1 and trim(coalesce(categoria, '')) <> '' limit 1",
+        [code]
+      );
+      const fromCatalog = pick(catalog.rows[0], "catalogo");
+      if (fromCatalog) return fromCatalog;
+    }
+    if (description) {
+      const sameDescription = await query(
+        `
+          select p.categoria, p.subcategoria, p.ncm
+          from products p
+          join lots l on l.id = p.lot_id
+          where l.user_id = $1
+            and p.id::text <> $2
+            and lower(trim(p.descricao)) = $3
+            and trim(coalesce(p.categoria, '')) <> ''
+          order by p.created_at desc
+          limit 1
+        `,
+        [userId, String(productId || ""), description]
+      );
+      return pick(sameDescription.rows[0], "mesma_descricao");
+    }
+    return null;
+  }
+
+  const db = await readDb();
+  const lotIds = new Set((db.lots || []).filter((lot) => lot.userId === userId).map((lot) => lot.id));
+  const candidates = (db.products || [])
+    .filter((product) => lotIds.has(product.lotId) && product.id !== productId && String(product.categoria || "").trim())
+    .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+  if (code) {
+    const found = pick(candidates.find((product) => String(product.codigoMl || "").trim().toUpperCase() === code), "mesmo_codigo");
+    if (found) return found;
+    const fromCatalog = pick(findCatalogProduct(db, code), "catalogo");
+    if (fromCatalog) return fromCatalog;
+  }
+  if (description) {
+    return pick(candidates.find((product) => String(product.descricao || "").trim().toLowerCase() === description), "mesma_descricao");
+  }
+  return null;
+}
+
 export async function createLabel(userId, productId, quantity = 1) {
   await ensureStore();
   const labelQuantity = Math.max(1, Math.round(Number(quantity || 1)));

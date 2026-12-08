@@ -106,7 +106,8 @@ const state = {
     suggestPrice: localStorage.getItem("etiquefacil.suggestPrice") === "true",
     includeText: localStorage.getItem("etiquefacil.includeText") === "true",
     customText: localStorage.getItem("etiquefacil.customText") || "",
-    largeQrLabel: localStorage.getItem("etiquefacil.largeQrLabel") !== "false"
+    largeQrLabel: localStorage.getItem("etiquefacil.largeQrLabel") !== "false",
+    autoCategory: localStorage.getItem("etiquefacil.autoCategory") !== "false"
   }
 };
 
@@ -2173,6 +2174,7 @@ function diverseLabelOptionsMarkup() {
       <label class="check-option"><input id="diverseAutoPrintToggle" type="checkbox" ${state.labelOptions.autoPrint ? "checked" : ""} /> Imprimir ao bipar</label>
       <label class="check-option"><input id="diverseIncludePriceToggle" type="checkbox" ${state.labelOptions.includePrice ? "checked" : ""} /> Etiqueta com preco</label>
       ${labelClubPriceOptionMarkup("diverseIncludeClubPriceToggle")}
+      ${autoCategoryOptionMarkup("diverseAutoCategoryToggle")}
       ${largeQrLabelOptionMarkup("diverseLargeQrLabelToggle")}
       <label class="check-option"><input id="diverseSuggestPriceToggle" type="checkbox" ${state.labelOptions.suggestPrice ? "checked" : ""} /> Sugerir preco antes de imprimir</label>
       <label class="check-option"><input id="diverseIncludeTextToggle" type="checkbox" ${state.labelOptions.includeText ? "checked" : ""} /> Texto na etiqueta</label>
@@ -2197,6 +2199,7 @@ function bindDiverseLabelOptions() {
     localStorage.setItem("etiquefacil.includePrice", String(state.labelOptions.includePrice));
   });
   bindClubPriceToggle("#diverseIncludeClubPriceToggle");
+  bindAutoCategoryToggle("#diverseAutoCategoryToggle");
   bindLargeQrLabelToggle("#diverseLargeQrLabelToggle");
   $("#diverseSuggestPriceToggle")?.addEventListener("change", (event) => {
     state.labelOptions.suggestPrice = event.currentTarget.checked;
@@ -2218,6 +2221,20 @@ function labelClubPriceOptionMarkup(id = "includeClubPriceToggle") {
   const settings = normalizePriceDisplaySettings(state.priceDisplaySettings);
   if (!settings.enabled) return "";
   return `<label class="check-option"><input id="${escapeHtml(id)}" type="checkbox" ${state.labelOptions.includeClubPrice ? "checked" : ""} /> Etiqueta com preco clube</label>`;
+}
+
+function autoCategoryOptionMarkup(id = "autoCategoryToggle") {
+  if (!isConferenceFieldEnabled("category")) return "";
+  return `<label class="check-option" title="Preenche a categoria com a de outro lote da conta que tenha o mesmo Codigo ML ou a mesma descricao"><input id="${escapeHtml(id)}" type="checkbox" ${state.labelOptions.autoCategory ? "checked" : ""} /> Categoria automatica</label>`;
+}
+
+function bindAutoCategoryToggle(selector) {
+  const toggle = $(selector);
+  if (!toggle) return;
+  toggle.addEventListener("change", (event) => {
+    state.labelOptions.autoCategory = event.currentTarget.checked;
+    localStorage.setItem("etiquefacil.autoCategory", String(state.labelOptions.autoCategory));
+  });
 }
 
 function largeQrLabelOptionMarkup(id = "largeQrLabelToggle") {
@@ -10515,6 +10532,7 @@ function renderRz(lot, codigoRz, { push = true } = {}) {
       <label class="check-option"><input id="autoPrintToggle" type="checkbox" ${state.labelOptions.autoPrint ? "checked" : ""} /> Imprimir ao bipar</label>
       <label class="check-option"><input id="includePriceToggle" type="checkbox" ${state.labelOptions.includePrice ? "checked" : ""} /> Etiqueta com preço</label>
       ${labelClubPriceOptionMarkup()}
+      ${autoCategoryOptionMarkup()}
       ${largeQrLabelOptionMarkup()}
       <label class="check-option"><input id="includeTextToggle" type="checkbox" ${state.labelOptions.includeText ? "checked" : ""} /> Texto na etiqueta</label>
       ${labelTextControls()}
@@ -10703,6 +10721,7 @@ function renderScanPage(lot, codigoRz, { lastCodigoMl = "" } = {}) {
         <label class="check-option"><input id="autoPrintToggle" type="checkbox" ${state.labelOptions.autoPrint ? "checked" : ""} /> Imprimir ao bipar</label>
         <label class="check-option"><input id="includePriceToggle" type="checkbox" ${state.labelOptions.includePrice ? "checked" : ""} /> Etiqueta com preco</label>
         ${labelClubPriceOptionMarkup()}
+        ${autoCategoryOptionMarkup()}
         ${largeQrLabelOptionMarkup()}
         <label class="check-option"><input id="includeTextToggle" type="checkbox" ${state.labelOptions.includeText ? "checked" : ""} /> Texto na etiqueta</label>
         ${labelNameFontControlsMarkup()}
@@ -10831,6 +10850,7 @@ function bindScanControls(lotId, codigoRz, items = []) {
     localStorage.setItem("etiquefacil.includePrice", String(state.labelOptions.includePrice));
   });
   bindClubPriceToggle("#includeClubPriceToggle");
+  bindAutoCategoryToggle("#autoCategoryToggle");
   bindLargeQrLabelToggle("#largeQrLabelToggle");
   bindLabelTextControls();
   $("#scanInput").addEventListener("keydown", (event) => {
@@ -11436,7 +11456,37 @@ async function printProductLabel(product, { lotId = "", afterPrint = null, skipR
   return true;
 }
 
-async function ensureProductDataBeforePrint(product, lotId) {
+// "Categoria automatica": se o produto esta sem categoria e a conta ja cadastrou o mesmo Codigo ML
+// (ou a mesma descricao) com categoria em outro lote, usa essa categoria. Com revisao antes de imprimir,
+// so pre-preenche o modal (o operador confirma ou troca); sem revisao, grava direto e segue a impressao.
+async function fillKnownCategoryBeforePrint(product, lotId) {
+  if (!state.labelOptions.autoCategory || !isConferenceFieldEnabled("category")) return product;
+  if (!product?.id || !lotId || String(product.categoria || "").trim()) return product;
+  try {
+    const productPath = `/api/lots/${encodeURIComponent(lotId)}/products/${encodeURIComponent(product.id)}`;
+    const { suggestion } = await api(`${productPath}/category-suggestion`);
+    if (!suggestion?.categoria) return product;
+    const patch = { categoria: suggestion.categoria };
+    if (!String(product.subcategoria || "").trim() && suggestion.subcategoria) patch.subcategoria = suggestion.subcategoria;
+    if (!String(product.ncm || "").trim()) {
+      const ncm = suggestion.ncm || ncmForCategory(suggestion.categoria);
+      if (ncm) patch.ncm = ncm;
+    }
+    if (shouldReviewProductBeforePrint()) return { ...product, ...patch };
+    const response = await api(productPath, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch)
+    });
+    return response.product || { ...product, ...patch };
+  } catch (error) {
+    console.warn("Categoria automatica: nao foi possivel buscar a categoria conhecida.", error);
+    return product;
+  }
+}
+
+async function ensureProductDataBeforePrint(originalProduct, lotId) {
+  const product = await fillKnownCategoryBeforePrint(originalProduct, lotId);
   const missingRequiredCategory = shouldRequireCategoryBeforePrint() && !String(product?.categoria || "").trim();
   const shouldReviewProduct = shouldReviewProductBeforePrint() && shouldAutoReviewProductBeforePrint(product);
   if (!shouldReviewProduct && !missingRequiredCategory) return product;
@@ -11454,7 +11504,12 @@ async function ensureProductDataBeforePrint(product, lotId) {
   return response.product || { ...product, ...edited };
 }
 
-async function requestProductReviewBeforePrint(product, lotId) {
+async function requestProductReviewBeforePrint(originalProduct, lotId) {
+  const product = await fillKnownCategoryBeforePrint(originalProduct, lotId);
+  if (!shouldReviewProductBeforePrint() && String(product?.categoria || "").trim()) {
+    await printLabel(product.id, { reviewed: true });
+    return;
+  }
   const missingRequiredCategory = shouldRequireCategoryBeforePrint() && !String(product?.categoria || "").trim();
   const edited = await openProductEditModal(product, { includeLogisticsFields: true, focusField: missingRequiredCategory ? "category" : "" });
   if (!edited) return;

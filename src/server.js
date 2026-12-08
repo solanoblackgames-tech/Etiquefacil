@@ -116,6 +116,7 @@ import {
   getTriageTransferLot,
   getPublicUserById,
   getUserProductWithLot,
+  findKnownProductCategory,
   getUserBlingCredentials,
   getUserBlingIntegration,
   getUserConferenceSettings,
@@ -2733,6 +2734,22 @@ app.patch("/api/lots/:lotId/products/:productId", requireAuth, async (req, res) 
     await enqueueProductSyncs({ userId, lot: result.lot, products: [result.product], errorMessage: "Produto atualizado aguardando envio ao Bling." });
     result.bling = { ok: false, queued: true, status: "queued", sku: result.product.sku };
     res.json(result);
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+app.get("/api/lots/:lotId/products/:productId/category-suggestion", requireAuth, async (req, res) => {
+  try {
+    const userId = workspaceUserId(req);
+    const found = await getUserProductWithLot(userId, req.params.productId);
+    if (!found || found.lot.id !== req.params.lotId) return res.status(404).json({ error: "Produto nao encontrado neste lote." });
+    const suggestion = await findKnownProductCategory(userId, {
+      productId: found.product.id,
+      codigoMl: found.product.codigoMl,
+      descricao: found.product.descricao
+    });
+    res.json({ suggestion });
   } catch (error) {
     sendError(res, error);
   }
