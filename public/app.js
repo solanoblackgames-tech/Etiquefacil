@@ -3,6 +3,7 @@ import { mountClassGeneration, mountClassPanel, isPrivateClassCode, recordPrivat
 
 const state = {
   user: null,
+  celular: null,
   adminUsers: [],
   adminBlingIntegrations: [],
   adminLots: [],
@@ -14482,6 +14483,7 @@ function triageDiagnosisPhotoFormMarkup(item) {
       <label>Fotos do laudo
         <input name="diagnosisPhotoFile" type="file" accept="image/png,image/jpeg,image/webp" multiple />
       </label>
+      ${celularConectarButtonMarkup()}
       <div class="triage-photo-preview ${item.diagnosisPhoto ? "" : "hidden"}" data-triage-photo-preview>
         ${triagePhotoPreviewMarkup(item.diagnosisPhoto)}
       </div>
@@ -14523,6 +14525,7 @@ function triageDiagnosisFormMarkup(item, { qrMode = false } = {}) {
       <label>Fotos do laudo
         <input name="diagnosisPhotoFile" type="file" accept="image/png,image/jpeg,image/webp" multiple />
       </label>
+      ${celularConectarButtonMarkup()}
       <p class="message" id="triageDetailMessage"></p>
       <div class="triage-photo-preview ${item.diagnosisPhoto ? "" : "hidden"}" data-triage-photo-preview>
         ${triagePhotoPreviewMarkup(item.diagnosisPhoto)}
@@ -14758,6 +14761,132 @@ function updateTriagePhotoPreview(form, photo) {
   preview.innerHTML = triagePhotoPreviewMarkup(photo);
 }
 
+// Celular tira foto do laudo: pareamento por QR (um por aba) e poll das fotos enquanto ha form de laudo na tela.
+const CELULAR_RENOVAR_MS = 9 * 60_000;
+const CELULAR_POLL_MS = 1500;
+
+function celularConectarLabel() {
+  return state.celular?.conectado ? "📱 Celular conectado" : "📱 Conectar celular";
+}
+
+function celularConectarButtonMarkup() {
+  return `<button type="button" class="ghost celular-conectar-button" data-celular-conectar>${celularConectarLabel()}</button>`;
+}
+
+function refreshCelularButtons() {
+  document.querySelectorAll("[data-celular-conectar]").forEach((button) => { button.textContent = celularConectarLabel(); });
+}
+
+function celularForm() {
+  const form = document.querySelector("#triageDetail .triage-diagnosis-form");
+  return form && form.offsetParent !== null ? form : null;
+}
+
+function closeCelularModal() {
+  clearTimeout(state.celular?.renovarTimer);
+  if (state.celular) state.celular.renovarTimer = null;
+  document.querySelector(".celular-modal")?.remove();
+}
+
+function clearCelularPareamento() {
+  closeCelularModal();
+  clearInterval(state.celular?.pollTimer);
+  state.celular = null;
+  refreshCelularButtons();
+}
+
+async function gerarCelularPareamento() {
+  const result = await api("/api/celular/pareamento", { method: "POST" });
+  const anterior = state.celular || {};
+  clearInterval(anterior.pollTimer);
+  state.celular = { token: result.token, url: result.url, expiraEm: result.expiraEm, conectado: false, renovarTimer: anterior.renovarTimer || null, pollTimer: setInterval(pollCelularFotos, CELULAR_POLL_MS), busy: false };
+  return state.celular;
+}
+
+function renderCelularModal() {
+  const modal = document.querySelector(".celular-modal");
+  const img = modal?.querySelector("img");
+  if (img && state.celular) img.src = `/api/qr.svg?value=${encodeURIComponent(state.celular.url)}`;
+}
+
+async function openCelularPareamento() {
+  const form = celularForm();
+  const message = form?.querySelector(".message");
+  try {
+    if (!state.celular || state.celular.expiraEm <= Date.now() + 30_000) await gerarCelularPareamento();
+  } catch (error) {
+    if (message) message.textContent = error.message;
+    return;
+  }
+  closeCelularModal();
+  const modal = document.createElement("div");
+  modal.className = "celular-modal";
+  modal.innerHTML = `<div class="celular-modal-box" role="dialog" aria-modal="true">
+    <h3>📱 Conectar celular</h3>
+    <img alt="QR code para conectar o celular" width="260" height="260" />
+    <p>Aponte a câmera do celular. O QR vale 10 minutos; depois de conectado, o celular fica ligado enquanto esta tela estiver aberta.</p>
+    <button type="button" class="ghost" data-celular-fechar>Fechar</button>
+  </div>`;
+  modal.addEventListener("click", (event) => {
+    if (event.target === modal || event.target.closest("[data-celular-fechar]")) closeCelularModal();
+  });
+  document.body.appendChild(modal);
+  renderCelularModal();
+  // Regera a cada 9 min enquanto o modal estiver aberto.
+  state.celular.renovarTimer = setTimeout(async function renovar() {
+    if (!document.querySelector(".celular-modal")) return;
+    try {
+      await gerarCelularPareamento();
+      renderCelularModal();
+      state.celular.renovarTimer = setTimeout(renovar, CELULAR_RENOVAR_MS);
+    } catch {
+      closeCelularModal();
+    }
+  }, CELULAR_RENOVAR_MS);
+}
+
+async function pollCelularFotos() {
+  const pareamento = state.celular;
+  if (!pareamento || pareamento.busy) return;
+  const form = celularForm();
+  if (!form) return;
+  const laudo = normalizeCode(form.dataset.triageCode);
+  pareamento.busy = true;
+  try {
+    const result = await api(`/api/celular/pareamento/${encodeURIComponent(pareamento.token)}/pc`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ laudo }) });
+    if (state.celular !== pareamento) return;
+    if (result.expiraEm) pareamento.expiraEm = result.expiraEm;
+    if (result.celularConectado && !pareamento.conectado) {
+      pareamento.conectado = true;
+      closeCelularModal();
+      refreshCelularButtons();
+    }
+    for (const entry of result.fotos || []) receiveCelularFoto(entry);
+  } catch (error) {
+    if (error.status === 404 || error.status === 403) clearCelularPareamento();
+  } finally {
+    pareamento.busy = false;
+  }
+}
+
+function receiveCelularFoto(entry) {
+  const form = celularForm();
+  if (!form) return;
+  const message = form.querySelector(".message");
+  if (normalizeCode(entry.laudo) !== normalizeCode(form.dataset.triageCode)) {
+    if (message) message.textContent = `Foto do celular era do laudo ${entry.laudo}, descartada.`;
+    return;
+  }
+  const photos = [...triagePhotoList(form.elements.diagnosisPhoto?.value), entry.foto];
+  const value = triagePhotoValue(photos);
+  if (value.length > 7 * 1024 * 1024) {
+    if (message) message.textContent = "As fotos devem somar ate 5 MB. A foto do celular foi descartada.";
+    return;
+  }
+  updateTriagePhotoPreview(form, value);
+  if (message) message.textContent = "Foto do celular adicionada. Clique em Salvar para gravar.";
+}
+
 async function handleTriageDetailSubmit(event) {
   if (event.target.matches(".triage-sale-form")) {
     event.preventDefault();
@@ -14962,6 +15091,10 @@ function handleTriageDetailClick(event) {
     photos.splice(Number(removePackage.dataset.removePackagePhoto), 1);
     form.elements.packagePhoto.value = triagePhotoValue(photos);
     form.querySelector('[data-package-photo-preview]').innerHTML = packagePhotoPreviewMarkup(form.elements.packagePhoto.value);
+    return;
+  }
+  if (event.target.closest("[data-celular-conectar]")) {
+    openCelularPareamento();
     return;
   }
   const removePhoto = event.target.closest("[data-remove-triage-photo]");

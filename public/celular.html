@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex" />
+  <title>Foto do laudo</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, sans-serif; background: #f3f4f6; color: #111827; padding: 16px; }
+    main { max-width: 480px; margin: 0 auto; display: grid; gap: 14px; }
+    h1 { font-size: 20px; margin: 0; }
+    .status { padding: 14px; border-radius: 10px; background: #fff; border: 1px solid #d1d5db; font-size: 17px; }
+    .status.ok { border-color: #16a34a; background: #f0fdf4; }
+    .status.erro { border-color: #dc2626; background: #fef2f2; }
+    .botao { display: block; width: 100%; padding: 26px 12px; font-size: 22px; font-weight: 700; text-align: center; border-radius: 14px; background: #2563eb; color: #fff; cursor: pointer; }
+    .botao.desativado { background: #9ca3af; pointer-events: none; }
+    input[type=file] { display: none; }
+    #msg { min-height: 24px; font-size: 16px; }
+    #msg.erro { color: #b91c1c; }
+    #msg.ok { color: #15803d; }
+    ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+    li { display: flex; align-items: center; gap: 10px; background: #fff; border-radius: 10px; padding: 8px; border: 1px solid #e5e7eb; }
+    li img { width: 56px; height: 56px; object-fit: cover; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>📱 Foto do laudo</h1>
+    <div class="status" id="status">Conectando...</div>
+    <label class="botao desativado" id="botao">📷 Tirar foto
+      <input type="file" id="arquivo" accept="image/*" capture="environment" />
+    </label>
+    <div id="msg"></div>
+    <ul id="lista"></ul>
+  </main>
+  <script>
+    (function () {
+      var token = decodeURIComponent(location.pathname.split("/").filter(Boolean).pop() || "");
+      var base = "/api/celular/" + encodeURIComponent(token);
+      var statusEl = document.getElementById("status");
+      var botao = document.getElementById("botao");
+      var arquivo = document.getElementById("arquivo");
+      var msg = document.getElementById("msg");
+      var lista = document.getElementById("lista");
+      var laudo = "";
+      var vencido = false;
+      var enviando = false;
+
+      function mostrar(texto, classe) { msg.textContent = texto; msg.className = classe || ""; }
+      function atualizarBotao() { botao.classList.toggle("desativado", !laudo || vencido || enviando); }
+
+      function poll() {
+        if (vencido) return;
+        fetch(base + "/estado", { cache: "no-store" }).then(function (r) {
+          if (r.status === 404) { vencido = true; laudo = ""; statusEl.className = "status erro"; statusEl.textContent = "QR vencido, gere outro no PC."; atualizarBotao(); return null; }
+          return r.json();
+        }).then(function (d) {
+          if (!d) return;
+          laudo = d.laudoAberto || "";
+          if (laudo) { statusEl.className = "status ok"; statusEl.textContent = "Laudo " + laudo + " aberto no PC"; }
+          else { statusEl.className = "status"; statusEl.textContent = d.pcConectado ? "Abra um laudo no PC" : "Abra um laudo no PC (PC sem sinal)"; }
+          atualizarBotao();
+        }).catch(function () { statusEl.className = "status erro"; statusEl.textContent = "Sem conexao. Tentando de novo..."; })
+          .then(function () { if (!vencido) setTimeout(poll, 2000); });
+      }
+
+      // Mesma compressao do app: 1280px, JPEG 0.82.
+      function comprimir(file) {
+        return new Promise(function (resolve, reject) {
+          var url = URL.createObjectURL(file);
+          var img = new Image();
+          img.onload = function () {
+            var w = img.naturalWidth, h = img.naturalHeight;
+            var escala = Math.min(1, 1280 / Math.max(w, h));
+            var canvas = document.createElement("canvas");
+            canvas.width = Math.max(1, Math.round(w * escala));
+            canvas.height = Math.max(1, Math.round(h * escala));
+            canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+            URL.revokeObjectURL(url);
+            resolve(canvas.toDataURL("image/jpeg", 0.82));
+          };
+          img.onerror = function () { URL.revokeObjectURL(url); reject(new Error("Nao foi possivel abrir a foto.")); };
+          img.src = url;
+        });
+      }
+
+      arquivo.addEventListener("change", function () {
+        var file = arquivo.files && arquivo.files[0];
+        arquivo.value = "";
+        if (!file || !laudo || enviando) return;
+        var alvo = laudo;
+        enviando = true; atualizarBotao(); mostrar("Enviando...", "");
+        comprimir(file).then(function (foto) {
+          return fetch(base + "/fotos", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ laudo: alvo, foto: foto }) })
+            .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) {
+              if (!r.ok) throw new Error(d.error || "Nao foi possivel enviar.");
+              return foto;
+            }); });
+        }).then(function (foto) {
+          mostrar("Foto enviada para o laudo " + alvo + " ✓", "ok");
+          var li = document.createElement("li");
+          var im = document.createElement("img"); im.src = foto; im.alt = "";
+          var t = document.createElement("span"); t.textContent = "Laudo " + alvo + " ✓";
+          li.appendChild(im); li.appendChild(t); lista.insertBefore(li, lista.firstChild);
+        }).catch(function (e) { mostrar(e.message || "Erro ao enviar.", "erro"); })
+          .then(function () { enviando = false; atualizarBotao(); });
+      });
+
+      poll();
+    })();
+  </script>
+</body>
+</html>
