@@ -2860,8 +2860,37 @@ h3 {
   font-weight: 700;
 }
 
+/* Leilao em 60x40: QR ao lado do laudo e da descricao, codigos de barras embaixo. Altura total ~32mm. */
 .triage-label-auction-inner {
-  gap: 0.4mm;
+  gap: 0.5mm;
+}
+
+.triage-label-auction-top {
+  align-items: center;
+  display: grid;
+  gap: 1.5mm;
+  grid-template-columns: 14mm 1fr;
+  width: 54mm;
+}
+
+.triage-label-simple-inner.triage-label-auction-inner .triage-label-qr {
+  height: 14mm;
+  width: 14mm;
+}
+
+.triage-label-auction-info {
+  display: grid;
+  gap: 0.6mm;
+  min-width: 0;
+}
+
+.triage-label-auction-info .triage-label-simple-code {
+  font-size: 9px;
+}
+
+.triage-label-simple-inner.triage-label-auction-inner .label-barcode,
+.triage-label-simple-inner.triage-label-auction-inner .triage-label-empty-barcode {
+  height: 6mm;
 }
 
 .triage-label-auction-ean {
@@ -2870,17 +2899,28 @@ h3 {
   justify-items: center;
 }
 
+.triage-label-simple-inner.triage-label-auction-inner .triage-label-auction-ean .label-barcode {
+  height: 4.5mm;
+}
+
 .triage-label-auction-ean span,
 .triage-label-auction-desc {
   font-size: 6pt;
   line-height: 1.1;
   max-width: 54mm;
   overflow: hidden;
+}
+
+.triage-label-auction-ean span {
   text-align: center;
 }
 
+/* Descricao em ate 3 linhas ao lado do QR. */
 .triage-label-auction-desc {
-  max-height: 7mm;
+  display: -webkit-box;
+  max-height: 8mm;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
 
 .triage-label-complete-inner {
@@ -7476,6 +7516,20 @@ h3 {
   #triageLabelPrintable .triage-label-simple-inner .triage-label-empty-barcode {
     height: 7mm;
     width: 54mm;
+  }
+
+  #triageLabelPrintable .triage-label-simple-inner.triage-label-auction-inner .triage-label-qr {
+    height: 14mm;
+    width: 14mm;
+  }
+
+  #triageLabelPrintable .triage-label-simple-inner.triage-label-auction-inner .label-barcode,
+  #triageLabelPrintable .triage-label-simple-inner.triage-label-auction-inner .triage-label-empty-barcode {
+    height: 6mm;
+  }
+
+  #triageLabelPrintable .triage-label-simple-inner.triage-label-auction-inner .triage-label-auction-ean .label-barcode {
+    height: 4.5mm;
   }
 
   .label-print:not(:last-of-type),
