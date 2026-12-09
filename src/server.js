@@ -201,6 +201,7 @@ import {
   updateOperatorViewSalePriceAccess,
   updateOperatorViewCostPriceAccess,
   updateOperatorForOwner,
+  ensureTriageItemAuction,
   updateTriageDiagnosis,
   updateTriageItemDetails,
   updateTriageSale,
@@ -1170,6 +1171,7 @@ app.patch("/api/triage/items/:code/details", requireAuth, requireTriageAccess, a
 app.patch("/api/triage/items/:code/diagnosis", requireAuth, requireTriageAccess, async (req, res) => {
   try {
     const userId = workspaceUserId(req);
+    await ensureTriageItemAuction(userId, req.params.code);
     const item = await updateTriageDiagnosis({
       userId,
       code: req.params.code,

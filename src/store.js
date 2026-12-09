@@ -2196,7 +2196,13 @@ export async function updateTriageDiagnosis({ userId, code, operatorUserId = nul
   if (!rule) throw new Error("Diagnostico nao configurado para a triagem.");
   const destination = normalizeTriageDestination(rule.destination);
   const diagnosis = String(payload.diagnosis ?? payload.description ?? payload.descricaoDiagnostico ?? payload.descricao_diagnostico ?? "").trim();
-  const diagnosisPhoto = normalizeTriageDiagnosisPhoto(payload.diagnosisPhoto ?? payload.photo ?? payload.foto ?? "");
+  let diagnosisPhoto = normalizeTriageDiagnosisPhoto(payload.diagnosisPhoto ?? payload.photo ?? payload.foto ?? "");
+  const currentItem = await getTriageItem(userId, code);
+  if (currentItem.leilao) {
+    // Item de leilao exige foto do teste; um novo laudo sem foto mantem a atual.
+    if (!diagnosisPhoto) diagnosisPhoto = normalizeTriageDiagnosisPhoto(currentItem.diagnosisPhoto || "");
+    if (!diagnosisPhoto) throw new Error("Item de leilao precisa da foto do teste.");
+  }
   const gradeAvaliada = normalizeGradeValue(payload.gradeAvaliada ?? payload.grade_avaliada ?? payload.gradeTestada ?? payload.grade_testada ?? payload.grade);
   // "OK venda direta" so sai com grade aceita e sem detalhe na descricao. Adicionar foto a um laudo ja salvo nao reabre isso.
   if (!photoOnly) {
@@ -5452,6 +5458,10 @@ async function takeLaudoOutOfOpenBag({ userId, triageItemId }) {
 
 export async function createOrUpdateTriageTransfer({ userId, item, createdByUserId = null, settings = null }) {
   await ensureStore();
+  if (item?.leilao) {
+    await takeLaudoOutOfOpenBag({ userId, triageItemId: item?.id });
+    return { status: "skipped", reason: "leilao" };
+  }
   const triageSettings = normalizeTriageTransferSettings(settings || await getUserTriageTransferSettings(userId));
   const rule = findTriageDiagnosisOption(triageSettings, item?.diagnosisCondition);
   if (!triageSettings.enabled || !rule?.transferEnabled) {
