@@ -11,6 +11,7 @@ import { createHash, randomBytes } from "node:crypto";
 import bcrypt from "bcryptjs";
 import PDFDocument from "pdfkit";
 import XLSX from "xlsx";
+import { createPublicLaudoHandlers, isPublicHost } from "./public-laudo.js";
 import { prepareTriagePhotoExport } from "./triage-photo-export.js";
 import { buildTransferFilesArchive } from "./transfer-files-export.js";
 import QRCode from "qrcode";
@@ -55,7 +56,7 @@ import { createSender, initGlobalview } from "./globalview.js";
 import { clientErrorRoute, noteApiError, observeApi, processHandlers, rememberSessionUser } from "./globalview-express.js";
 import { DEFAULT_NCM_BY_CATEGORY } from "./ncm-categories.js";
 import { confirmTotalAndQueue, dispatchBagAndSync, recordBagMissingTriage, operatorActorId, receivePieceAndSync, receiveScanForOperator, runStockTransferJob, syncTransferLotToBling } from "./bag-dispatch.js";
-import { bagForceReceiveRefusal, bagManualBlingRefusal, transferItemsForBling, transferQrPath } from "./bags.js";
+import { bagForceReceiveRefusal, bagManualBlingRefusal, findTriageDiagnosisOption, transferItemsForBling, transferQrPath } from "./bags.js";
 import { sessionUserGuard } from "./session-user-guard.js";
 import { buildSecuritySealsPdf, fullPageSealQuantity, normalizeSecuritySealOptions } from "./security-seals.js";
 import { buildWmsLocationLabelsPdf, buildWmsPositionCodes, normalizeExpeditionDocument, normalizeWmsDeposit } from "./wms-labels.js";
@@ -108,6 +109,7 @@ import {
   getPublicTransferLotDetail,
   getStoreHealth,
   getTriageItem,
+  getTriageItemByPublicToken,
   getTriageStats,
   listTriageStatsItems,
   listTriageStatsRows,
@@ -1026,6 +1028,17 @@ app.get("/tv/:token", (req, res) => {
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.sendFile(path.join(__dirname, "..", "public", "tv.html"));
 });
+
+// Laudo publico de leilao (QR da etiqueta): sem login, so o token abre.
+const publicLaudo = createPublicLaudoHandlers({
+  getItem: getTriageItemByPublicToken,
+  getLabel: async (item) => {
+    const settings = await getUserTriageTransferSettings(item.userId);
+    return findTriageDiagnosisOption(settings, item.diagnosisCondition)?.label || "";
+  }
+});
+app.get("/p/:token", (req, res) => publicLaudo.page(req, res).catch((error) => sendError(res, error)));
+app.get("/p/:token/foto/:n", (req, res) => publicLaudo.photo(req, res).catch((error) => sendError(res, error)));
 
 app.get("/api/triage/wms-labels.pdf", requireAuth, requireOwner, requireTriageAccess, async (req, res) => {
   try {
@@ -3818,6 +3831,19 @@ const OPERATOR_HIDDEN_COST_FIELDS = new Set([
 
 function triageStatusUrl(req, code) {
   return `${req.protocol}://${req.get("host")}/laudo/${encodeURIComponent(code)}`;
+}
+
+// Base dos links impressos (QR de leilao). Em host publico sempre https: etiqueta impressa com http:// nao tem conserto.
+function publicBaseUrl(req) {
+  const configured = String(process.env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
+  if (configured) return configured;
+  const host = req.get("host");
+  const scheme = isPublicHost(host) ? "https" : req.protocol;
+  return `${scheme}://${host}`;
+}
+
+function publicLaudoUrl(req, token) {
+  return `${publicBaseUrl(req)}/p/${token}`;
 }
 
 async function publicUserForId(userId) {
