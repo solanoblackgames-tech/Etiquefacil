@@ -121,3 +121,31 @@ test("rota: foto como link redireciona e rotulo cai no codigo se falhar", async 
   await h.page({ params: { token: TOKEN } }, page);
   assert.ok(page.body.includes("COD_X"));
 });
+
+test("so aceita jpeg, png e webp", () => {
+  assert.equal(decodeLaudoPhoto("data:image/svg+xml;base64,PHN2Zz4="), null);
+  assert.equal(decodeLaudoPhoto("data:image/jpg;base64,/9j/").contentType, "image/jpeg");
+  assert.equal(decodeLaudoPhoto("data:image/png;base64,iVBORw0K").contentType, "image/png");
+  assert.equal(decodeLaudoPhoto("data:image/webp;base64,UklGRg==").contentType, "image/webp");
+});
+
+test("rota: falha na consulta da 503 neutro e loga, nao 404", async () => {
+  const errors = [];
+  const h = createPublicLaudoHandlers({ getItem: async () => { throw new Error("db fora"); }, getLabel: async () => "", onError: (e) => errors.push(e) });
+  const page = fakeRes();
+  await h.page({ params: { token: TOKEN } }, page);
+  assert.equal(page.statusCode, 503);
+  assert.equal(page.headers["cache-control"], "no-store");
+  assert.ok(page.body.includes("Nao foi possivel abrir o laudo agora."));
+  const photo = fakeRes();
+  await h.photo({ params: { token: TOKEN, n: "1" } }, photo);
+  assert.equal(photo.statusCode, 503);
+  assert.equal(errors.length, 2);
+});
+
+test("rota: foto sai com nosniff", async () => {
+  const h = handlers(JPEG);
+  const r = fakeRes();
+  await h.photo({ params: { token: TOKEN, n: "1" } }, r);
+  assert.equal(r.headers["x-content-type-options"], "nosniff");
+});

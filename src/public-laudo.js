@@ -27,14 +27,19 @@ export function listLaudoPhotos(diagnosisPhoto) {
   return [raw];
 }
 
+// Lista fechada: nada de svg ou html servido na origem do app.
+const ALLOWED_PHOTO_TYPES = { "image/jpeg": "image/jpeg", "image/jpg": "image/jpeg", "image/png": "image/png", "image/webp": "image/webp" };
+
 export function decodeLaudoPhoto(photo) {
   const value = String(photo ?? "").trim();
   if (/^https?:\/\//i.test(value)) return { redirect: value };
   const match = /^data:(image\/[a-z0-9.+-]+);base64,([a-z0-9+/=\s_-]*)$/i.exec(value);
   if (!match) return null;
+  const contentType = ALLOWED_PHOTO_TYPES[match[1].toLowerCase()];
+  if (!contentType) return null;
   const buffer = Buffer.from(match[2].replace(/\s+/g, ""), "base64");
   if (!buffer.length) return null;
-  return { contentType: match[1].toLowerCase(), buffer };
+  return { contentType, buffer };
 }
 
 export function isPublicHost(host) {
@@ -90,26 +95,39 @@ export function renderPublicLaudoHtml(item = {}, { photoUrls = [], diagnosisLabe
   return page(item.descricao ? `Laudo - ${item.descricao}` : "Laudo do produto", body);
 }
 
+export function renderPublicLaudoUnavailableHtml() {
+  return page("Laudo indisponivel", `<section class="card"><h1>Nao foi possivel abrir o laudo agora. Tente de novo em instantes.</h1></section>`);
+}
+
 export function renderPublicLaudoNotFoundHtml() {
   return page("Laudo nao encontrado", `<section class="card"><h1>Laudo nao encontrado.</h1></section>`);
 }
 
 // Handlers das rotas publicas. `getItem(token)` e `getLabel(item)` vem do server (store), para testar sem Express.
-export function createPublicLaudoHandlers({ getItem, getLabel }) {
+export function createPublicLaudoHandlers({ getItem, getLabel, onError = (error) => console.error("laudo publico:", error) }) {
+  const UNAVAILABLE = Symbol("unavailable");
   async function load(token) {
     try {
       return await getItem(token);
-    } catch {
-      return null;
+    } catch (error) {
+      try { onError(error); } catch {}
+      return UNAVAILABLE;
     }
   }
   function notFound(res) {
     res.status(404).setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
     res.type("html").send(renderPublicLaudoNotFoundHtml());
+  }
+  function unavailable(res) {
+    res.status(503).setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.type("html").send(renderPublicLaudoUnavailableHtml());
   }
   return {
     async page(req, res) {
       const item = await load(req.params.token);
+      if (item === UNAVAILABLE) return unavailable(res);
       if (!item) return notFound(res);
       const count = listLaudoPhotos(item.diagnosisPhoto).length;
       const photoUrls = Array.from({ length: count }, (_, index) => `/p/${encodeURIComponent(req.params.token)}/foto/${index + 1}`);
@@ -120,10 +138,12 @@ export function createPublicLaudoHandlers({ getItem, getLabel }) {
         diagnosisLabel = "";
       }
       res.setHeader("Cache-Control", "no-store");
+      res.setHeader("X-Content-Type-Options", "nosniff");
       res.type("html").send(renderPublicLaudoHtml(item, { photoUrls, diagnosisLabel: diagnosisLabel || item.diagnosisCondition || "" }));
     },
     async photo(req, res) {
       const item = await load(req.params.token);
+      if (item === UNAVAILABLE) return unavailable(res);
       const n = /^\d+$/.test(String(req.params.n)) ? Number(req.params.n) : 0;
       const photo = item && n >= 1 ? listLaudoPhotos(item.diagnosisPhoto)[n - 1] : null;
       const decoded = photo ? decodeLaudoPhoto(photo) : null;
@@ -133,6 +153,7 @@ export function createPublicLaudoHandlers({ getItem, getLabel }) {
         return res.redirect(302, decoded.redirect);
       }
       res.setHeader("Cache-Control", "private, max-age=300");
+      res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("Content-Type", decoded.contentType);
       res.send(decoded.buffer);
     }
