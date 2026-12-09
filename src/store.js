@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
 import pg from "pg";
 import { buildTriageStatsRowsSql } from "./triage-stats-query.js";
@@ -1962,6 +1962,15 @@ export async function getTriageItem(userId, code) {
 
 export async function lookupTriageItemByScan(userId, value) {
   await ensureStore();
+  const scanToken = publicTokenFromScan(value);
+  if (scanToken) {
+    if (hasPostgres()) {
+      const result = await query("select * from triage_items where user_id = $1 and public_token = $2 limit 1", [userId, scanToken]);
+      return result.rows[0] ? triageItemFromRow(result.rows[0]) : null;
+    }
+    const tokenDb = await readDb();
+    return (tokenDb.triageItems || []).find((item) => item.userId === userId && item.publicToken && item.publicToken === scanToken) || null;
+  }
   const candidates = triageCodeCandidates(value);
   if (!candidates.length) return null;
 
@@ -2003,11 +2012,18 @@ export async function createTriageItem({ userId, createdByUserId, operatorUserId
     destination: "",
     diagnosisCondition: "",
     diagnosis: "",
+    leilao: false,
+    publicToken: "",
     createdAt: now,
     updatedAt: now,
     diagnosedAt: null
   }));
   const item = await hydrateTriageInputPrice(userId, input);
+  // So o SKU decide se e leilao (nunca EAN nem codigo ML); o cliente nao define leilao nem token.
+  if (await isAuctionSku(userId, item.sku)) {
+    item.leilao = true;
+    item.publicToken = newTriagePublicToken();
+  }
 
   await ensureTriageSecuritySealAvailable({ userId, securitySealCode: item.securitySealCode });
   await ensureTriageSerialAvailable({ userId, serial: item.serial });
@@ -2056,6 +2072,130 @@ export async function createTriageItem({ userId, createdByUserId, operatorUserId
   return enrichTriageGradeComparisonFromDb(db, userId, item, lotIds);
 }
 
+const TRIAGE_PUBLIC_TOKEN_RE = /^[A-Za-z0-9_-]{22}$/;
+
+function newTriagePublicToken() {
+  return randomBytes(16).toString("base64url");
+}
+
+function auctionSkuVerdict(flags, sku) {
+  if (!flags.length) return false;
+  const allAuction = flags.every(Boolean);
+  if (!allAuction && flags.some(Boolean)) console.warn(`SKU ${sku} esta em lote de leilao e em lote comum; item nao marcado como leilao.`);
+  return allAuction;
+}
+
+// SKU exato (sem caixa e sem espacos). Vale leilao so se todos os produtos com esse SKU estao em lote de leilao.
+export async function isAuctionSku(userId, sku) {
+  const normalized = String(sku || "").trim().toUpperCase();
+  if (!normalized) return false;
+  await ensureStore();
+  if (hasPostgres()) {
+    let result;
+    try {
+      result = await query(
+        `select l.leilao
+         from products p
+         join lots l on l.id = p.lot_id
+         where l.user_id = $1 and upper(trim(p.sku)) = $2`,
+        [userId, normalized]
+      );
+    } catch (error) {
+      // Banco sem a coluna lots.leilao: nada e leilao, a triagem de TV segue normal.
+      if (error.code === "42703") return false;
+      throw error;
+    }
+    return auctionSkuVerdict(result.rows.map((row) => Boolean(row.leilao)), normalized);
+  }
+  const db = await readDb();
+  const lotsById = new Map((db.lots || []).filter((lot) => lot.userId === userId).map((lot) => [lot.id, lot]));
+  const flags = (db.products || [])
+    .filter((product) => lotsById.has(product.lotId) && String(product.sku || "").trim().toUpperCase() === normalized)
+    .map((product) => Boolean(lotsById.get(product.lotId).leilao));
+  return auctionSkuVerdict(flags, normalized);
+}
+
+// Promove item antigo quando o lote foi marcado depois. Nunca troca um token existente.
+export async function ensureTriageItemAuction(userId, code) {
+  await ensureStore();
+  const normalized = normalizeCode(code);
+  const current = await getTriageItem(userId, normalized);
+  if (current.leilao && current.publicToken) return current;
+  if (!(await isAuctionSku(userId, current.sku))) return current;
+  const token = newTriagePublicToken();
+  if (hasPostgres()) {
+    try {
+      await query(
+        "update triage_items set leilao = true, public_token = $3 where user_id = $1 and upper(code) = upper($2) and public_token = ''",
+        [userId, normalized, token]
+      );
+    } catch (error) {
+      // Sem as colunas novas no banco, devolve o item como esta, sem promover.
+      if (error.code === "42703") return current;
+      throw error;
+    }
+    return getTriageItem(userId, normalized);
+  }
+  const db = await readDb();
+  const item = (db.triageItems || []).find((candidate) => candidate.userId === userId && normalizeCode(candidate.code) === normalized);
+  if (item && !item.publicToken) {
+    item.leilao = true;
+    item.publicToken = token;
+    await writeDb(db);
+  }
+  return getTriageItem(userId, normalized);
+}
+
+// Itens de triagem cujo SKU e de um produto do lote, promovidos a leilao quando cabe. So voltam os de leilao, com foto, em ordem de codigo.
+export async function listLotAuctionTriageItems(userId, lotId) {
+  await ensureStore();
+  const id = String(lotId || "").trim();
+  if (!id) return [];
+  let codes;
+  if (hasPostgres()) {
+    const result = await query(
+      `select t.code
+       from triage_items t
+       where t.user_id = $1 and t.sku <> ''
+         and upper(trim(t.sku)) in (
+           select upper(trim(p.sku)) from products p join lots l on l.id = p.lot_id
+           where l.id = $2 and l.user_id = $1 and trim(p.sku) <> ''
+         )
+       order by t.code`,
+      [userId, id]
+    );
+    codes = result.rows.map((row) => row.code);
+  } else {
+    const db = await readDb();
+    const lot = (db.lots || []).find((candidate) => candidate.id === id && candidate.userId === userId);
+    if (!lot) return [];
+    const skus = new Set((db.products || []).filter((product) => product.lotId === id).map((product) => String(product.sku || "").trim().toUpperCase()).filter(Boolean));
+    codes = (db.triageItems || [])
+      .filter((item) => item.userId === userId && skus.has(String(item.sku || "").trim().toUpperCase()))
+      .map((item) => item.code)
+      .sort();
+  }
+  const items = [];
+  for (const code of codes) {
+    const item = await ensureTriageItemAuction(userId, code);
+    if (item?.leilao === true && item.publicToken) items.push(item);
+  }
+  return items;
+}
+
+// Busca publica: o token e a unica chave, entao so formato exato (22 caracteres, caixa respeitada) consulta o banco.
+export async function getTriageItemByPublicToken(token) {
+  const value = String(token ?? "");
+  if (!TRIAGE_PUBLIC_TOKEN_RE.test(value)) return null;
+  await ensureStore();
+  if (hasPostgres()) {
+    const result = await query("select * from triage_items where public_token = $1 and public_token <> '' limit 1", [value]);
+    return result.rows[0] ? triageItemFromRow(result.rows[0]) : null;
+  }
+  const db = await readDb();
+  return (db.triageItems || []).find((item) => item.publicToken && item.publicToken === value) || null;
+}
+
 function findOpenTriageLabel(items = [], item = {}) {
   return items
     .filter((candidate) => candidate.userId === item.userId
@@ -2071,7 +2211,7 @@ async function findTriageItemScannedAsSku(userId, sku) {
   if (!raw) return null;
   const found = await lookupTriageItemByScan(userId, raw);
   if (found) return getTriageItem(userId, found.code);
-  if (/LAB-\d{8}-\d{6}/i.test(raw) || /ETIQUEFACIL/i.test(raw)) {
+  if (/LAB-\d{8}-\d{6}/i.test(raw) || /ETIQUEFACIL/i.test(raw) || publicTokenFromScan(raw)) {
     throw new Error("O codigo bipado e o QR de uma etiqueta de laudo, nao um SKU, e essa etiqueta nao foi encontrada.");
   }
   return null;
@@ -2115,7 +2255,13 @@ export async function updateTriageDiagnosis({ userId, code, operatorUserId = nul
   if (!rule) throw new Error("Diagnostico nao configurado para a triagem.");
   const destination = normalizeTriageDestination(rule.destination);
   const diagnosis = String(payload.diagnosis ?? payload.description ?? payload.descricaoDiagnostico ?? payload.descricao_diagnostico ?? "").trim();
-  const diagnosisPhoto = normalizeTriageDiagnosisPhoto(payload.diagnosisPhoto ?? payload.photo ?? payload.foto ?? "");
+  let diagnosisPhoto = normalizeTriageDiagnosisPhoto(payload.diagnosisPhoto ?? payload.photo ?? payload.foto ?? "");
+  const currentItem = await getTriageItem(userId, code);
+  if (currentItem.leilao) {
+    // Item de leilao exige foto do teste; um novo laudo sem foto mantem a atual.
+    if (!diagnosisPhoto) diagnosisPhoto = normalizeTriageDiagnosisPhoto(currentItem.diagnosisPhoto || "");
+    if (!diagnosisPhoto) throw new Error("Item de leilao precisa da foto do teste.");
+  }
   const gradeAvaliada = normalizeGradeValue(payload.gradeAvaliada ?? payload.grade_avaliada ?? payload.gradeTestada ?? payload.grade_testada ?? payload.grade);
   // "OK venda direta" so sai com grade aceita e sem detalhe na descricao. Adicionar foto a um laudo ja salvo nao reabre isso.
   if (!photoOnly) {
@@ -2875,6 +3021,88 @@ export async function updateUserLotOperatorVisibility(userId, lotId, hidden) {
   const lot = getUserLotFromDb(db, userId, lotId);
   if (!lot) throw notFound("Lote nao encontrado.");
   lot.ocultoOperadores = ocultoOperadores;
+  await writeDb(db);
+  return summarizeLot(db, lot, true);
+}
+
+function normalizeSkuPrefix(value) {
+  return String(value || "").trim().toUpperCase();
+}
+
+function auctionPrefixConflict(prefixo, other) {
+  const error = new Error(
+    `Lote de leilao precisa de prefixo de SKU exclusivo. O prefixo ${prefixo} ja e usado no lote ${other}.`
+  );
+  error.status = 409;
+  return error;
+}
+
+const AUCTION_LOT_LOCKED_MESSAGE = "Este lote ja tem itens de leilao com laudo publico e nao pode ser desmarcado.";
+const AUCTION_LOT_NO_PREFIX_MESSAGE = "Lote de leilao precisa de prefixo de SKU.";
+
+function auctionLotError(message, status) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+
+// Lote de leilao precisa de prefixo de SKU exclusivo na conta: o SKU do item aponta para um unico lote.
+export async function updateUserLotAuction(userId, lotId, leilao) {
+  await ensureStore();
+  const marcar = Boolean(leilao);
+  if (hasPostgres()) {
+    const found = await query("select prefixo_sku from lots where id = $1 and user_id = $2 limit 1", [lotId, userId]);
+    if (!found.rows.length) throw notFound("Lote nao encontrado.");
+    if (!marcar) {
+      let promoted;
+      try {
+        promoted = await query(
+          `select 1
+           from triage_items t
+           where t.user_id = $1 and t.leilao = true and t.sku <> ''
+             and upper(trim(t.sku)) in (
+               select upper(trim(p.sku)) from products p join lots l on l.id = p.lot_id
+               where l.id = $2 and l.user_id = $1 and trim(p.sku) <> ''
+             )
+           limit 1`,
+          [userId, lotId]
+        );
+      } catch (error) {
+        if (error.code !== "42703") throw error;
+        promoted = { rows: [] };
+      }
+      if (promoted.rows.length) throw auctionLotError(AUCTION_LOT_LOCKED_MESSAGE, 409);
+    }
+    if (marcar) {
+      const prefixo = normalizeSkuPrefix(found.rows[0].prefixo_sku);
+      if (!prefixo) throw auctionLotError(AUCTION_LOT_NO_PREFIX_MESSAGE, 400);
+      const conflict = await query(
+        "select nome_arquivo from lots where user_id = $1 and id <> $2 and upper(btrim(coalesce(prefixo_sku, ''))) = $3 limit 1",
+        [userId, lotId, prefixo]
+      );
+      if (conflict.rows.length) throw auctionPrefixConflict(prefixo, conflict.rows[0].nome_arquivo);
+    }
+    await query("update lots set leilao = $3 where id = $1 and user_id = $2", [lotId, userId, marcar]);
+    return getUserLotDetail(userId, lotId);
+  }
+
+  const db = await readDb();
+  const lot = getUserLotFromDb(db, userId, lotId);
+  if (!lot) throw notFound("Lote nao encontrado.");
+  if (!marcar) {
+    const lotSkus = new Set((db.products || []).filter((product) => product.lotId === lot.id).map((product) => String(product.sku || "").trim().toUpperCase()).filter(Boolean));
+    const promoted = (db.triageItems || []).some((item) => item.userId === userId && item.leilao === true && lotSkus.has(String(item.sku || "").trim().toUpperCase()));
+    if (promoted) throw auctionLotError(AUCTION_LOT_LOCKED_MESSAGE, 409);
+  }
+  if (marcar) {
+    const prefixo = normalizeSkuPrefix(lot.prefixoSku);
+    if (!prefixo) throw auctionLotError(AUCTION_LOT_NO_PREFIX_MESSAGE, 400);
+    const other = db.lots.find(
+      (item) => item.userId === userId && item.id !== lotId && normalizeSkuPrefix(item.prefixoSku) === prefixo
+    );
+    if (other) throw auctionPrefixConflict(prefixo, other.nomeArquivo);
+  }
+  lot.leilao = marcar;
   await writeDb(db);
   return summarizeLot(db, lot, true);
 }
@@ -5325,6 +5553,10 @@ async function takeLaudoOutOfOpenBag({ userId, triageItemId }) {
 
 export async function createOrUpdateTriageTransfer({ userId, item, createdByUserId = null, settings = null }) {
   await ensureStore();
+  if (item?.leilao) {
+    await takeLaudoOutOfOpenBag({ userId, triageItemId: item?.id });
+    return { status: "skipped", reason: "leilao" };
+  }
   const triageSettings = normalizeTriageTransferSettings(settings || await getUserTriageTransferSettings(userId));
   const rule = findTriageDiagnosisOption(triageSettings, item?.diagnosisCondition);
   if (!triageSettings.enabled || !rule?.transferEnabled) {
@@ -5494,8 +5726,13 @@ export async function createOrUpdateTriageTransfer({ userId, item, createdByUser
 
 export async function scanTransferLot({ userId, transferLotId, code, externalProduct = null }) {
   await ensureStore();
-  const normalized = normalizeCode(code);
+  let normalized = normalizeCode(code);
   if (!normalized) throw new Error("Informe o Codigo ML ou SKU.");
+  // O token do QR diferencia caixa e normalizeCode poe tudo em maiusculas: resolve para o codigo LAB da mesma conta antes.
+  if (publicTokenFromScan(code)) {
+    const byToken = await lookupTriageItemByScan(userId, code);
+    if (byToken) normalized = normalizeCode(byToken.code);
+  }
   const normalizedExternalProduct = normalizeExternalTransferProduct(externalProduct, normalized);
   if (hasPostgres()) return scanTransferLotPg({ userId, transferLotId, code: normalized, externalProduct: normalizedExternalProduct });
 
@@ -7491,6 +7728,7 @@ async function ensurePgStore() {
     alter table lots add column if not exists percentual_custo numeric not null default 0;
     alter table lots add column if not exists no_sheet_suggestions jsonb not null default '[]'::jsonb;
     alter table lots add column if not exists oculto_operadores boolean not null default false;
+    alter table lots add column if not exists leilao boolean not null default false;
     alter table products add column if not exists ean text not null default '';
     alter table products add column if not exists ncm text not null default '';
     alter table products add column if not exists data_validade text not null default '';
@@ -7554,6 +7792,9 @@ async function ensurePgStore() {
     alter table triage_items add column if not exists preco_custo numeric not null default 0;
     alter table triage_items add column if not exists grade_avaliada text not null default '';
     alter table triage_items add column if not exists security_seal_code text not null default '';
+    alter table triage_items add column if not exists leilao boolean not null default false;
+    alter table triage_items add column if not exists public_token text not null default '';
+    create unique index if not exists triage_items_public_token_idx on triage_items (public_token) where public_token <> '';
     create index if not exists triage_events_item_created_idx on triage_events(triage_item_id, created_at desc);
     alter table catalog_rejected_requests add column if not exists created_by_user_id text;
     alter table catalog_rejected_requests add column if not exists operator_user_id text;
@@ -7757,6 +7998,18 @@ async function ensurePgLightweightColumns() {
     await query("alter table lots add column if not exists oculto_operadores boolean not null default false");
   } catch (error) {
     console.error("Falha ao garantir coluna lots.oculto_operadores:", error.message);
+  }
+  try {
+    await query("alter table lots add column if not exists leilao boolean not null default false");
+  } catch (error) {
+    console.error("Falha ao garantir coluna lots.leilao:", error.message);
+  }
+  try {
+    await query("alter table triage_items add column if not exists leilao boolean not null default false");
+    await query("alter table triage_items add column if not exists public_token text not null default ''");
+    await query("create unique index if not exists triage_items_public_token_idx on triage_items (public_token) where public_token <> ''");
+  } catch (error) {
+    console.error("Falha ao garantir colunas de leilao em triage_items:", error.message);
   }
 }
 
@@ -8689,6 +8942,8 @@ async function insertOperatorActivityRows(client, activities = []) {
 
 async function insertTriageItemRows(client, items = []) {
   const target = client || { query };
+  // So inclui leilao/public_token quando algum item e de leilao: o insert de TV nao depende das colunas novas.
+  const withAuction = items.some((item) => item.leilao === true);
   await insertRows(
     target,
     "triage_items",
@@ -8720,6 +8975,7 @@ async function insertTriageItemRows(client, items = []) {
       "diagnosis_photo",
       "mercado_livre_sale_number",
       "package_photo",
+      ...(withAuction ? ["leilao", "public_token"] : []),
       "created_at",
       "updated_at",
       "diagnosed_at"
@@ -8752,6 +9008,7 @@ async function insertTriageItemRows(client, items = []) {
       item.diagnosisPhoto || "",
       item.mercadoLivreSaleNumber || "",
       item.packagePhoto || "",
+      ...(withAuction ? [Boolean(item.leilao), item.publicToken || ""] : []),
       item.createdAt,
       item.updatedAt || item.createdAt,
       item.diagnosedAt || null
@@ -9669,7 +9926,10 @@ async function scanLaudoIntoBagPg(client, { userId, lot, code, bagSettings }) {
   if (lot.status !== "open") throw new Error(BAG_RELEASED_SCAN_REFUSAL);
   const candidates = triageCodeCandidates(code);
   const itemResult = candidates.length
-    ? await client.query("select * from triage_items where user_id = $1 and upper(code) = any($2::text[]) order by created_at desc limit 1", [userId, candidates])
+    ? await client.query(
+      "select * from triage_items where user_id = $1 and upper(code) = any($2::text[]) order by created_at desc limit 1",
+      [userId, candidates]
+    )
     : { rows: [] };
   if (!itemResult.rows[0]) throw new Error(BAG_SCAN_LAUDO_ONLY_MESSAGE);
   // rele o laudo ja travado: o diagnostico lido antes do lock pode ter mudado (rediagnostico concorrente)
@@ -11850,8 +12110,10 @@ const BAG_SCAN_LAUDO_ONLY_MESSAGE = "Bipe o laudo da peca.";
 
 function findBagTriageItemJson(db, userId, code) {
   const candidates = triageCodeCandidates(code);
+  const scanToken = publicTokenFromScan(code);
   const item = (db.triageItems || []).find((candidate) => (
-    candidate.userId === userId && candidates.includes(normalizeCode(candidate.code))
+    candidate.userId === userId
+    && (candidates.includes(normalizeCode(candidate.code)) || (scanToken && candidate.publicToken === scanToken))
   ));
   if (!item) throw new Error(BAG_SCAN_LAUDO_ONLY_MESSAGE);
   return item;
@@ -11929,8 +12191,10 @@ function assertBagTotalConfirmable(items, receivedTotal) {
 
 function findAuctionGroupingTriageProduct(db, userId, code, transferLotId) {
   const candidates = triageCodeCandidates(code);
+  const scanToken = publicTokenFromScan(code);
   const item = (db.triageItems || []).find((candidate) => (
-    candidate.userId === userId && candidates.includes(normalizeCode(candidate.code))
+    candidate.userId === userId
+    && (candidates.includes(normalizeCode(candidate.code)) || (scanToken && candidate.publicToken === scanToken))
   ));
   if (!item) return null;
   if (item.status !== "diagnosticado") throw new Error("Item de triagem ainda nao possui laudo salvo.");
@@ -12150,6 +12414,8 @@ function triageItemFromRow(row) {
   return {
     mercadoLivreSaleNumber: row.mercado_livre_sale_number || "",
     packagePhoto: row.package_photo || "",
+    leilao: Boolean(row.leilao),
+    publicToken: row.public_token || "",
     id: row.id,
     userId: row.user_id,
     createdByUserId: row.created_by_user_id || row.user_id,
@@ -12232,6 +12498,7 @@ function lotFromRow(row) {
     proximoSequencialSku: Number(row.proximo_sequencial_sku),
     noSheetSuggestions: normalizeNoSheetSuggestions(row.no_sheet_suggestions || []),
     ocultoOperadores: Boolean(row.oculto_operadores),
+    leilao: Boolean(row.leilao),
     createdAt: iso(row.created_at)
   };
 }
@@ -12250,6 +12517,7 @@ function lotFromPrefixedRow(row, prefix) {
     proximoSequencialSku: Number(row[`${prefix}proximo_sequencial_sku`]),
     noSheetSuggestions: normalizeNoSheetSuggestions(row[`${prefix}no_sheet_suggestions`] || []),
     ocultoOperadores: Boolean(row[`${prefix}oculto_operadores`]),
+    leilao: Boolean(row[`${prefix}leilao`]),
     createdAt: iso(row[`${prefix}created_at`])
   };
 }
@@ -14723,6 +14991,15 @@ function applyTransferLotTotalConfirmation(lot, items, reports, { receivedTotal,
   }
 }
 
+// Token do laudo publico em uma URL bipada (com ou sem esquema, com ou sem barra no final). Caixa respeitada.
+export function publicTokenFromScan(value) {
+  const raw = String(value ?? "").trim();
+  const at = raw.indexOf("/p/");
+  if (at < 0) return "";
+  const token = raw.slice(at + 3).split(/[/?#]/)[0];
+  return TRIAGE_PUBLIC_TOKEN_RE.test(token) ? token : "";
+}
+
 function triageCodeCandidates(value) {
   const raw = String(value || "").trim();
   const candidates = [];
@@ -14954,6 +15231,8 @@ function normalizeTriageInput(input = {}) {
     larguraCaixa: optionalNum(input.larguraCaixa ?? input.largura_caixa ?? input.largura),
     comprimentoCaixa: optionalNum(input.comprimentoCaixa ?? input.comprimento_caixa ?? input.comprimento ?? input.profundidade),
     pesoCaixa: optionalNum(input.pesoCaixa ?? input.peso_caixa ?? input.peso),
+    leilao: Boolean(input.leilao),
+    publicToken: String(input.publicToken || "").trim(),
     status: input.status || "aguardando_teste",
     destination: input.destination || "",
     diagnosisCondition: normalizeTriageDiagnosisCondition(input.diagnosisCondition ?? input.diagnosis_condition, { allowEmpty: true }),

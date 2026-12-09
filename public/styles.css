@@ -2860,6 +2860,29 @@ h3 {
   font-weight: 700;
 }
 
+.triage-label-auction-inner {
+  gap: 0.4mm;
+}
+
+.triage-label-auction-ean {
+  align-items: center;
+  display: grid;
+  justify-items: center;
+}
+
+.triage-label-auction-ean span,
+.triage-label-auction-desc {
+  font-size: 6pt;
+  line-height: 1.1;
+  max-width: 54mm;
+  overflow: hidden;
+  text-align: center;
+}
+
+.triage-label-auction-desc {
+  max-height: 7mm;
+}
+
 .triage-label-complete-inner {
   background: #fff;
   box-sizing: border-box;

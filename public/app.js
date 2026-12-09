@@ -9744,7 +9744,8 @@ async function handleTransferDetailSubmit(event) {
   if (!transferLotId) return;
   const input = event.target.querySelector("input[name='code']");
   const button = event.target.querySelector("button");
-  const code = normalizeCode(input.value);
+  // O token do QR publico (/p/<token>) diferencia maiusculas: so os demais codigos vao em maiusculas.
+  const code = //p//i.test(input.value) ? input.value.trim() : normalizeCode(input.value);
   input.value = code;
   if (!code) return;
   button.disabled = true;
@@ -10071,6 +10072,7 @@ function renderLots() {
       <span class="muted">${lotMeta}</span>
       ${lot.totalExcessExternal ? `<span class="badge excess">${lot.totalExcessExternal} excedente(s)</span>` : ""}
       ${lot.ocultoOperadores ? '<span class="badge hidden-lot">Oculto para operadores</span>' : ""}
+      ${lot.leilao ? '<span class="badge auction-lot">Lote de leilao</span>' : ""}
     `;
     card.addEventListener("click", () => {
       if (["operator", "account_admin"].includes(state.user?.role)) selectLot(lot.id);
@@ -10151,6 +10153,8 @@ function renderLotPreview(lot) {
           <h2>${escapeHtml(lot.nomeArquivo)}</h2>
         </div>
         <div class="heading-actions">
+          ${canManage ? `<button type="button" class="ghost" id="toggleLotAuctionButton">${lot.leilao ? "Desmarcar leilao" : "Marcar como leilao"}</button>` : ""}
+          ${lot.leilao ? `<button type="button" class="ghost" id="auctionReportButton">Relatorio do leilao</button>` : ""}
           ${canManage ? `<button type="button" class="ghost" id="toggleLotOperatorVisibilityButton">${lot.ocultoOperadores ? "Mostrar aos operadores" : "Ocultar dos operadores"}</button>` : ""}
           <button type="button" id="openLotButton">Abrir lote</button>
         </div>
@@ -10181,9 +10185,75 @@ function renderLotPreview(lot) {
     </section>
   `;
   $("#openLotButton").addEventListener("click", () => selectLot(lot.id));
+  $("#toggleLotAuctionButton")?.addEventListener("click", (event) => toggleLotAuction(lot, event.currentTarget));
+  $("#auctionReportButton")?.addEventListener("click", (event) => downloadAuctionReport(lot, event.currentTarget));
   $("#toggleLotOperatorVisibilityButton")?.addEventListener("click", (event) => toggleLotOperatorVisibility(lot, event.currentTarget));
   bindBulkLotEditor(lot, detail);
   if (lot.classMode) refreshPrivateClasses(detail, lot);
+}
+
+// Baixa a planilha e o PDF do lote de leilao. Erro (lote sem marca, host nao publico) aparece na mensagem do detalhe.
+async function downloadAuctionReport(lot, button) {
+  const message = $("#downloadMessage");
+  if (message) message.textContent = "";
+  if (button) button.disabled = true;
+  try {
+    const files = [];
+    for (const ext of ["xlsx", "pdf"]) {
+      const response = await sessionFetch(`/api/lots/${encodeURIComponent(lot.id)}/leilao.${ext}`);
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(payload.error || "Nao foi possivel gerar o relatorio do leilao.");
+      }
+      files.push({ ext, blob: await response.blob() });
+    }
+    for (const { ext, blob } of files) {
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = `${String(lot.nomeArquivo || "lote").replace(/[^\w.-]+/g, "_")}-leilao.${ext}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    }
+    if (message) {
+      message.style.color = "#0f766e";
+      message.textContent = "Relatorio do leilao enviado para o navegador (xlsx e pdf).";
+    }
+  } catch (error) {
+    if (message) {
+      message.style.color = "";
+      message.textContent = error.message;
+    } else {
+      alert(error.message);
+    }
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function toggleLotAuction(lot, button) {
+  if (!lot.leilao && !confirm("Marcar como lote de leilao? Os itens deste lote passam a exigir foto no laudo, nao transferem deposito no Bling e imprimem a etiqueta de leilao. Itens ja promovidos nao voltam atras.")) return;
+  if (button) button.disabled = true;
+  try {
+    const response = await api(`/api/lots/${encodeURIComponent(lot.id)}/auction`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ leilao: !lot.leilao })
+    });
+    state.lots = state.lots.map((item) => (item.id === lot.id ? { ...item, leilao: response.lot.leilao } : item));
+    renderLots();
+    if (state.previewLotId === lot.id) renderLotPreview(response.lot);
+  } catch (error) {
+    const message = $("#downloadMessage");
+    if (message) {
+      message.style.color = "";
+      message.textContent = error.message;
+    } else {
+      alert(error.message);
+    }
+    if (button) button.disabled = false;
+  }
 }
 
 async function toggleLotOperatorVisibility(lot, button) {
@@ -14136,7 +14206,31 @@ function triageLabelCompleteMarkup(item = {}) {
   `;
 }
 
+// Etiqueta de leilao: QR do laudo publico, SKU, EAN e codigo. Sem preco, sem destino, sem operador.
+function triageLabelAuctionMarkup(item = {}) {
+  const ean = String(item.ean || "").trim();
+  const eanBarcode = /^\d{13}$/.test(ean) ? ean13Svg(ean) : code39Svg(ean);
+  const sku = item.sku || "";
+  return `
+    <div class="triage-label-simple-inner triage-label-auction-inner">
+      <img class="triage-label-qr" src="${escapeHtml(item.publicQrDataUrl || "")}" alt="QR Code laudo ${escapeHtml(item.code)}" />
+      ${sku ? code39Svg(sku) : '<div class="triage-label-empty-barcode"></div>'}
+      <strong>${escapeHtml(sku || "-")}</strong>
+      ${ean ? `<div class="triage-label-auction-ean">${eanBarcode}<span>${escapeHtml(ean)}</span></div>` : ""}
+      <span class="triage-label-simple-code">${escapeHtml(item.code || "-")}</span>
+      <span class="triage-label-auction-desc">${escapeHtml(item.descricao || "")}</span>
+    </div>
+  `;
+}
+
 function triageLabelMarkup(item = {}) {
+  if (item.leilao === true) {
+    const auction = triageLabelAuctionMarkup(item);
+    return `
+    <div class="triage-label-simple triage-label-auction">${auction}</div>
+    <div class="triage-label-complete triage-label-auction">${auction}</div>
+  `;
+  }
   return `
     <div class="triage-label-simple">${triageLabelSimpleMarkup(item)}</div>
     <div class="triage-label-complete">${triageLabelCompleteMarkup(item)}</div>
@@ -14167,6 +14261,15 @@ function safeTriageLabelMarkup(item = {}) {
 
 async function printTriageLabel(mode = "simple") {
   if (!$("#triageLabelPrintable")) return;
+  const auctionBlock = $("#triageLabelPrintable").dataset.auctionBlock || "";
+  if (auctionBlock) {
+    const message = $("#triageDetailMessage");
+    if (message) {
+      message.style.color = "";
+      message.textContent = auctionBlock;
+    }
+    return;
+  }
   const complete = mode === "complete";
   finishTriageLabelPrint();
   $("#triageLabelPrintable").classList.toggle("triage-label-mode-complete", complete);
@@ -14185,13 +14288,15 @@ function renderTriageDetail(item, { openEdit = false, focusSelector = null } = {
   const deleteButton = item.canDelete
     ? `<button type="button" class="danger ghost" data-delete-triage-item>Excluir etiqueta</button>`
     : "";
-  const printButton = canPrintTriageLabel(item)
+  const printButton = canPrintTriageLabel(item) && item.leilao
+    ? `<button type="button" data-print-triage-label="simple">Etiqueta de leilao</button>`
+    : canPrintTriageLabel(item)
     ? `<button type="button" data-print-triage-label="simple">Simples 60x40</button><button type="button" data-print-triage-label="complete">Completa 100x150</button>`
     : "";
   detail.classList.remove("empty");
   detail.innerHTML = `
     <section class="triage-detail-grid">
-      <div class="triage-label-preview" id="triageLabelPrintable">
+      <div class="triage-label-preview" id="triageLabelPrintable" data-auction-block="${escapeHtml(item.auctionPrintBlock || "")}">
         ${safeTriageLabelMarkup(item)}
       </div>
       <div class="triage-info">
@@ -14693,7 +14798,12 @@ async function handleTriageDetailSubmit(event) {
     const code = form.dataset.triageCode || state.selectedTriageCode;
     const formData = new FormData(form);
     formData.delete("diagnosisPhotoFile");
-    formData.set("diagnosisPhoto", await readTriageDiagnosisPhoto(form));
+    const diagnosisPhoto = await readTriageDiagnosisPhoto(form);
+    formData.set("diagnosisPhoto", diagnosisPhoto);
+    const currentItem = state.triageItems.find((candidate) => candidate.code === code);
+    if (currentItem?.leilao && !String(diagnosisPhoto || "").trim() && !currentItem.hasDiagnosisPhoto && !currentItem.diagnosisPhoto) {
+      throw new Error("Item de leilao precisa da foto do teste.");
+    }
     const response = await api(`/api/triage/items/${encodeURIComponent(code)}/diagnosis`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },

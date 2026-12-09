@@ -11,6 +11,8 @@ import { createHash, randomBytes } from "node:crypto";
 import bcrypt from "bcryptjs";
 import PDFDocument from "pdfkit";
 import XLSX from "xlsx";
+import { createPublicLaudoHandlers, hostOfUrl, isPublicHost, isValidPublicBaseUrl, resolvePublicBaseUrl } from "./public-laudo.js";
+import { buildAuctionReportPdf, buildAuctionReportRows, buildAuctionReportXlsx } from "./auction-report.js";
 import { prepareTriagePhotoExport } from "./triage-photo-export.js";
 import { buildTransferFilesArchive } from "./transfer-files-export.js";
 import QRCode from "qrcode";
@@ -55,7 +57,7 @@ import { createSender, initGlobalview } from "./globalview.js";
 import { clientErrorRoute, noteApiError, observeApi, processHandlers, rememberSessionUser } from "./globalview-express.js";
 import { DEFAULT_NCM_BY_CATEGORY } from "./ncm-categories.js";
 import { confirmTotalAndQueue, dispatchBagAndSync, recordBagMissingTriage, operatorActorId, receivePieceAndSync, receiveScanForOperator, runStockTransferJob, syncTransferLotToBling } from "./bag-dispatch.js";
-import { bagForceReceiveRefusal, bagManualBlingRefusal, transferItemsForBling, transferQrPath } from "./bags.js";
+import { bagForceReceiveRefusal, bagManualBlingRefusal, findTriageDiagnosisOption, transferItemsForBling, transferQrPath } from "./bags.js";
 import { sessionUserGuard } from "./session-user-guard.js";
 import { buildSecuritySealsPdf, fullPageSealQuantity, normalizeSecuritySealOptions } from "./security-seals.js";
 import { buildWmsLocationLabelsPdf, buildWmsPositionCodes, normalizeExpeditionDocument, normalizeWmsDeposit } from "./wms-labels.js";
@@ -108,6 +110,8 @@ import {
   getPublicTransferLotDetail,
   getStoreHealth,
   getTriageItem,
+  getTriageItemByPublicToken,
+  publicTokenFromScan,
   getTriageStats,
   listTriageStatsItems,
   listTriageStatsRows,
@@ -189,6 +193,7 @@ import {
   updateNoSheetSuggestions,
   updateLotProduct,
   updateUserLotDetails,
+  updateUserLotAuction,
   updateUserLotOperatorVisibility,
   isUserLotHiddenFromOperators,
   updateOperatorTriageAccess,
@@ -200,6 +205,8 @@ import {
   updateOperatorViewSalePriceAccess,
   updateOperatorViewCostPriceAccess,
   updateOperatorForOwner,
+  ensureTriageItemAuction,
+  listLotAuctionTriageItems,
   updateTriageDiagnosis,
   updateTriageItemDetails,
   updateTriageSale,
@@ -1025,6 +1032,17 @@ app.get("/tv/:token", (req, res) => {
   res.sendFile(path.join(__dirname, "..", "public", "tv.html"));
 });
 
+// Laudo publico de leilao (QR da etiqueta): sem login, so o token abre.
+const publicLaudo = createPublicLaudoHandlers({
+  getItem: getTriageItemByPublicToken,
+  getLabel: async (item) => {
+    const settings = await getUserTriageTransferSettings(item.userId);
+    return findTriageDiagnosisOption(settings, item.diagnosisCondition)?.label || "";
+  }
+});
+app.get("/p/:token", (req, res) => publicLaudo.page(req, res).catch((error) => sendError(res, error)));
+app.get("/p/:token/foto/:n", (req, res) => publicLaudo.photo(req, res).catch((error) => sendError(res, error)));
+
 app.get("/api/triage/wms-labels.pdf", requireAuth, requireOwner, requireTriageAccess, async (req, res) => {
   try {
     const options = normalizeWmsDeposit(req.query || {});
@@ -1169,6 +1187,7 @@ app.patch("/api/triage/items/:code/details", requireAuth, requireTriageAccess, a
 app.patch("/api/triage/items/:code/diagnosis", requireAuth, requireTriageAccess, async (req, res) => {
   try {
     const userId = workspaceUserId(req);
+    await ensureTriageItemAuction(userId, req.params.code);
     const item = await updateTriageDiagnosis({
       userId,
       code: req.params.code,
@@ -1663,7 +1682,9 @@ app.get("/api/public/transfer-lots/:transferLotId", requirePublicTransferReceive
 
 app.post("/api/transfer-lots/:transferLotId/scan", requireAuth, requireTransferAccess, async (req, res) => {
   try {
-    const code = String(req.body.code || req.body.codigoMl || "").trim().toUpperCase();
+    const rawCode = String(req.body.code || req.body.codigoMl || "").trim();
+    // O token do QR publico (/p/<token>) diferencia maiusculas: nao pode passar por toUpperCase.
+    const code = publicTokenFromScan(rawCode) ? rawCode : rawCode.toUpperCase();
     await recordOperatorActivity(req.session.user, "scan_transfer", { transferLotId: req.params.transferLotId, code });
     const result = await scanTransferLotWithBlingFallback({
       userId: workspaceUserId(req),
@@ -2464,6 +2485,53 @@ app.patch("/api/lots/:lotId/operator-visibility", requireAuth, requireOwner, asy
   try {
     const lot = await updateUserLotOperatorVisibility(workspaceUserId(req), req.params.lotId, req.body?.ocultoOperadores === true);
     res.json({ lot });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+app.patch("/api/lots/:lotId/auction", requireAuth, requireOwner, async (req, res) => {
+  try {
+    const lot = await updateUserLotAuction(workspaceUserId(req), req.params.lotId, req.body?.leilao === true);
+    res.json({ lot });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// Relatorio do lote de leilao (xlsx e pdf): mesmas linhas, links publicos dos laudos.
+async function loadAuctionReport(req) {
+  const userId = workspaceUserId(req);
+  const lot = await getUserLotDetail(userId, req.params.lotId);
+  if (!lot) throw Object.assign(new Error("Lote nao encontrado."), { status: 404 });
+  if (!lot.leilao) throw Object.assign(new Error("Este lote nao esta marcado como leilao."), { status: 400 });
+  if (!isPublicHost(hostOfUrl(publicBaseUrl(req)))) throw Object.assign(new Error(AUCTION_HOST_MESSAGE), { status: 400 });
+  const items = await listLotAuctionTriageItems(userId, lot.id);
+  const settings = await getUserTriageTransferSettings(userId);
+  const rows = buildAuctionReportRows(items, {
+    publicUrlFor: (token) => publicLaudoUrl(req, token),
+    diagnosisLabelFor: (item) => findTriageDiagnosisOption(settings, item.diagnosisCondition)?.label || item.diagnosisCondition || ""
+  });
+  return { lot, items, rows };
+}
+
+app.get("/api/lots/:lotId/leilao.xlsx", requireAuth, requireTriageAccess, async (req, res) => {
+  try {
+    const { lot, rows } = await loadAuctionReport(req);
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="${safeFileName(lot.nomeArquivo)}-leilao.xlsx"`);
+    res.send(buildAuctionReportXlsx(lot.nomeArquivo, rows));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+app.get("/api/lots/:lotId/leilao.pdf", requireAuth, requireTriageAccess, async (req, res) => {
+  try {
+    const { lot, rows, items } = await loadAuctionReport(req);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${safeFileName(lot.nomeArquivo)}-leilao.pdf"`);
+    res.send(await buildAuctionReportPdf(lot.nomeArquivo, rows, items));
   } catch (error) {
     sendError(res, error);
   }
@@ -3808,6 +3876,22 @@ function triageStatusUrl(req, code) {
   return `${req.protocol}://${req.get("host")}/laudo/${encodeURIComponent(code)}`;
 }
 
+let warnedInvalidPublicBaseUrl = false;
+
+// Base dos links impressos (QR de leilao). PUBLIC_BASE_URL invalida e ignorada, com um aviso so.
+function publicBaseUrl(req) {
+  const configured = String(process.env.PUBLIC_BASE_URL || "").trim();
+  if (configured && !isValidPublicBaseUrl(configured) && !warnedInvalidPublicBaseUrl) {
+    warnedInvalidPublicBaseUrl = true;
+    console.warn("PUBLIC_BASE_URL invalida, ignorada.");
+  }
+  return resolvePublicBaseUrl({ configured, host: req.get("host") || "", protocol: req.protocol });
+}
+
+function publicLaudoUrl(req, token) {
+  return `${publicBaseUrl(req)}/p/${token}`;
+}
+
 async function publicUserForId(userId) {
   if (!userId) return null;
   try {
@@ -3848,8 +3932,16 @@ async function withTriageListData(req, items = []) {
   }));
 }
 
-async function withTriageQrData(req, value, { includeHistory = false, includeTransfer = false } = {}) {
-  if (Array.isArray(value)) return Promise.all(value.map((item) => withTriageQrData(req, item, { includeHistory, includeTransfer })));
+const AUCTION_PHOTO_MESSAGE = "Item de leilao precisa da foto do teste.";
+const AUCTION_HOST_MESSAGE = "Abra o Etiquefacil pelo endereco publico para imprimir a etiqueta de leilao.";
+
+async function withTriageQrData(req, value, { includeHistory = false, includeTransfer = false, promote = true } = {}) {
+  if (Array.isArray(value)) return Promise.all(value.map((item) => withTriageQrData(req, item, { includeHistory, includeTransfer, promote: false })));
+  // Promocao a leilao so para um item (detalhe, criacao, laudo, impressao); nunca na lista da fila.
+  if (promote !== false && value && !value.leilao) {
+    const promoted = await ensureTriageItemAuction(workspaceUserId(req), value.code);
+    if (promoted?.leilao === true) value = promoted;
+  }
   const statusUrl = triageStatusUrl(req, value.code);
   const [operatorUser, createdByUser, diagnosedByUser] = await Promise.all([
     publicUserForId(value.operatorUserId),
@@ -3871,8 +3963,21 @@ async function withTriageQrData(req, value, { includeHistory = false, includeTra
       )
     : undefined;
   const triageTransfer = includeTransfer ? await getTriageTransferLot(workspaceUserId(req), value.id) : undefined;
+  let auctionFields = {};
+  if (value.leilao === true && value.publicToken) {
+    const publicUrl = publicLaudoUrl(req, value.publicToken);
+    let auctionPrintBlock = "";
+    if (!isPublicHost(hostOfUrl(publicBaseUrl(req)))) auctionPrintBlock = AUCTION_HOST_MESSAGE;
+    else if (value.status === "diagnosticado" && !value.hasDiagnosisPhoto && !value.diagnosisPhoto) auctionPrintBlock = AUCTION_PHOTO_MESSAGE;
+    auctionFields = {
+      publicUrl,
+      publicQrDataUrl: await QRCode.toDataURL(publicUrl, { margin: 1, width: 220 }),
+      auctionPrintBlock
+    };
+  }
   return {
     ...value,
+    ...auctionFields,
     operatorUser,
     createdByUser,
     diagnosedByUser,
