@@ -14215,12 +14215,16 @@ function triageLabelAuctionMarkup(item = {}) {
   const sku = item.sku || "";
   return `
     <div class="triage-label-simple-inner triage-label-auction-inner">
-      <img class="triage-label-qr" src="${escapeHtml(item.publicQrDataUrl || "")}" alt="QR Code laudo ${escapeHtml(item.code)}" />
+      <div class="triage-label-auction-top">
+        <img class="triage-label-qr" src="${escapeHtml(item.publicQrDataUrl || "")}" alt="QR Code laudo ${escapeHtml(item.code)}" />
+        <div class="triage-label-auction-info">
+          <span class="triage-label-simple-code">${escapeHtml(item.code || "-")}</span>
+          <span class="triage-label-auction-desc">${escapeHtml(item.descricao || "")}</span>
+        </div>
+      </div>
       ${sku ? code39Svg(sku) : '<div class="triage-label-empty-barcode"></div>'}
       <strong>${escapeHtml(sku || "-")}</strong>
       ${ean ? `<div class="triage-label-auction-ean">${eanBarcode}<span>${escapeHtml(ean)}</span></div>` : ""}
-      <span class="triage-label-simple-code">${escapeHtml(item.code || "-")}</span>
-      <span class="triage-label-auction-desc">${escapeHtml(item.descricao || "")}</span>
     </div>
   `;
 }
