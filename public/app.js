@@ -14162,7 +14162,30 @@ function triageLabelCompleteMarkup(item = {}) {
   `;
 }
 
+// Etiqueta de leilao: QR do laudo publico, SKU, EAN e codigo. Sem preco, sem destino, sem operador.
+function triageLabelAuctionMarkup(item = {}) {
+  const ean = String(item.ean || "").trim();
+  const eanBarcode = /^d{13}$/.test(ean) ? ean13Svg(ean) : code39Svg(ean);
+  const sku = item.sku || "";
+  return `
+    <div class="triage-label-simple-inner triage-label-auction-inner">
+      <img class="triage-label-qr" src="${escapeHtml(item.publicQrDataUrl || "")}" alt="QR Code laudo ${escapeHtml(item.code)}" />
+      <strong>${escapeHtml(sku || "-")}</strong>
+      ${ean ? `<div class="triage-label-auction-ean">${eanBarcode}<span>${escapeHtml(ean)}</span></div>` : ""}
+      <span class="triage-label-simple-code">${escapeHtml(item.code || "-")}</span>
+      <span class="triage-label-auction-desc">${escapeHtml(item.descricao || "")}</span>
+    </div>
+  `;
+}
+
 function triageLabelMarkup(item = {}) {
+  if (item.leilao === true) {
+    const auction = triageLabelAuctionMarkup(item);
+    return `
+    <div class="triage-label-simple triage-label-auction">${auction}</div>
+    <div class="triage-label-complete triage-label-auction">${auction}</div>
+  `;
+  }
   return `
     <div class="triage-label-simple">${triageLabelSimpleMarkup(item)}</div>
     <div class="triage-label-complete">${triageLabelCompleteMarkup(item)}</div>
@@ -14193,6 +14216,15 @@ function safeTriageLabelMarkup(item = {}) {
 
 async function printTriageLabel(mode = "simple") {
   if (!$("#triageLabelPrintable")) return;
+  const auctionBlock = $("#triageLabelPrintable").dataset.auctionBlock || "";
+  if (auctionBlock) {
+    const message = $("#triageDetailMessage");
+    if (message) {
+      message.style.color = "";
+      message.textContent = auctionBlock;
+    }
+    return;
+  }
   const complete = mode === "complete";
   finishTriageLabelPrint();
   $("#triageLabelPrintable").classList.toggle("triage-label-mode-complete", complete);
@@ -14217,7 +14249,7 @@ function renderTriageDetail(item, { openEdit = false, focusSelector = null } = {
   detail.classList.remove("empty");
   detail.innerHTML = `
     <section class="triage-detail-grid">
-      <div class="triage-label-preview" id="triageLabelPrintable">
+      <div class="triage-label-preview" id="triageLabelPrintable" data-auction-block="${escapeHtml(item.auctionPrintBlock || "")}">
         ${safeTriageLabelMarkup(item)}
       </div>
       <div class="triage-info">

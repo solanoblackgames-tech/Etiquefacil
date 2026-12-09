@@ -3886,8 +3886,19 @@ async function withTriageListData(req, items = []) {
   }));
 }
 
+const AUCTION_PHOTO_MESSAGE = "Item de leilao precisa da foto do teste.";
+const AUCTION_HOST_MESSAGE = "Abra o Etiquefacil pelo endereco publico para imprimir a etiqueta de leilao.";
+
 async function withTriageQrData(req, value, { includeHistory = false, includeTransfer = false } = {}) {
   if (Array.isArray(value)) return Promise.all(value.map((item) => withTriageQrData(req, item, { includeHistory, includeTransfer })));
+  // Promocao a leilao so para um item (detalhe, criacao, laudo, impressao); nunca na lista da fila.
+  if (value && !value.leilao) {
+    try {
+      value = (await ensureTriageItemAuction(workspaceUserId(req), value.code)) || value;
+    } catch (error) {
+      console.warn("Nao foi possivel verificar leilao do item:", error.message);
+    }
+  }
   const statusUrl = triageStatusUrl(req, value.code);
   const [operatorUser, createdByUser, diagnosedByUser] = await Promise.all([
     publicUserForId(value.operatorUserId),
@@ -3909,8 +3920,21 @@ async function withTriageQrData(req, value, { includeHistory = false, includeTra
       )
     : undefined;
   const triageTransfer = includeTransfer ? await getTriageTransferLot(workspaceUserId(req), value.id) : undefined;
+  let auctionFields = {};
+  if (value.leilao === true && value.publicToken) {
+    const publicUrl = publicLaudoUrl(req, value.publicToken);
+    let auctionPrintBlock = "";
+    if (!isPublicHost(new URL(publicBaseUrl(req)).host)) auctionPrintBlock = AUCTION_HOST_MESSAGE;
+    else if (value.status === "diagnosticado" && !value.hasDiagnosisPhoto && !value.diagnosisPhoto) auctionPrintBlock = AUCTION_PHOTO_MESSAGE;
+    auctionFields = {
+      publicUrl,
+      publicQrDataUrl: await QRCode.toDataURL(publicUrl, { margin: 1, width: 220 }),
+      auctionPrintBlock
+    };
+  }
   return {
     ...value,
+    ...auctionFields,
     operatorUser,
     createdByUser,
     diagnosedByUser,
