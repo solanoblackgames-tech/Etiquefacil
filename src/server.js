@@ -11,6 +11,7 @@ import { createHash, randomBytes } from "node:crypto";
 import bcrypt from "bcryptjs";
 import PDFDocument from "pdfkit";
 import XLSX from "xlsx";
+import { pareamentoCelular } from "./celular-pareamento.js";
 import { createPublicLaudoHandlers, hostOfUrl, isPublicHost, isValidPublicBaseUrl, resolvePublicBaseUrl } from "./public-laudo.js";
 import { buildAuctionReportPdf, buildAuctionReportRows, buildAuctionReportXlsx } from "./auction-report.js";
 import { prepareTriagePhotoExport } from "./triage-photo-export.js";
@@ -1026,6 +1027,43 @@ app.get("/api/public/tv/:token", async (req, res) => {
   } catch (error) {
     sendError(res, error);
   }
+});
+
+// Celular tira foto do laudo: PC pareia por QR (login), celular so usa o token.
+app.post("/api/celular/pareamento", requireAuth, requireTriageAccess, (req, res) => {
+  const { token, expiraEm } = pareamentoCelular.gerar({ userId: req.session.user.id, workspaceUserId: workspaceUserId(req) });
+  res.json({ token, url: `${publicBaseUrl(req)}/celular/${token}`, expiraEm });
+});
+
+app.post("/api/celular/pareamento/:token/pc", requireAuth, (req, res) => {
+  try {
+    const userId = req.session.user.id;
+    const { expiraEm } = pareamentoCelular.informarLaudoAberto(req.params.token, userId, req.body?.laudo);
+    const fotos = pareamentoCelular.consumirFotos(req.params.token, userId);
+    res.json({ fotos, expiraEm, celularConectado: pareamentoCelular.celularConectado(req.params.token) });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+app.get("/api/celular/:token/estado", (req, res) => {
+  const estado = pareamentoCelular.estado(req.params.token);
+  if (!estado) return res.status(404).json({ error: "QR vencido. Gere outro no PC." });
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ ok: true, laudoAberto: estado.laudoAberto, pcConectado: estado.pcConectado });
+});
+
+app.post("/api/celular/:token/fotos", (req, res) => {
+  try {
+    res.json({ ok: true, ...pareamentoCelular.adicionarFoto(req.params.token, req.body || {}) });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+app.get("/celular/:token", (req, res) => {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.sendFile(path.join(__dirname, "..", "public", "celular.html"));
 });
 
 app.get("/tv/:token", (req, res) => {
