@@ -3932,10 +3932,10 @@ async function withTriageListData(req, items = []) {
 const AUCTION_PHOTO_MESSAGE = "Item de leilao precisa da foto do teste.";
 const AUCTION_HOST_MESSAGE = "Abra o Etiquefacil pelo endereco publico para imprimir a etiqueta de leilao.";
 
-async function withTriageQrData(req, value, { includeHistory = false, includeTransfer = false } = {}) {
-  if (Array.isArray(value)) return Promise.all(value.map((item) => withTriageQrData(req, item, { includeHistory, includeTransfer })));
+async function withTriageQrData(req, value, { includeHistory = false, includeTransfer = false, promote = true } = {}) {
+  if (Array.isArray(value)) return Promise.all(value.map((item) => withTriageQrData(req, item, { includeHistory, includeTransfer, promote: false })));
   // Promocao a leilao so para um item (detalhe, criacao, laudo, impressao); nunca na lista da fila.
-  if (value && !value.leilao) {
+  if (promote !== false && value && !value.leilao) {
     const promoted = await ensureTriageItemAuction(workspaceUserId(req), value.code);
     if (promoted?.leilao === true) value = promoted;
   }
