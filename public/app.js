@@ -14208,17 +14208,21 @@ function triageLabelCompleteMarkup(item = {}) {
   `;
 }
 
-// Etiqueta de leilao: QR do laudo publico, SKU, EAN e codigo. Sem preco, sem destino, sem operador.
+// Etiqueta de leilao: QR do laudo publico, SKU, EAN, codigo e grade avaliada. Sem preco, sem destino, sem operador.
 function triageLabelAuctionMarkup(item = {}) {
   const ean = String(item.ean || "").trim();
   const eanBarcode = /^\d{13}$/.test(ean) ? ean13Svg(ean) : code39Svg(ean);
   const sku = item.sku || "";
+  const grade = String(item.gradeAvaliada || "").trim();
   return `
     <div class="triage-label-simple-inner triage-label-auction-inner">
       <div class="triage-label-auction-top">
         <img class="triage-label-qr" src="${escapeHtml(item.publicQrDataUrl || "")}" alt="QR Code laudo ${escapeHtml(item.code)}" />
         <div class="triage-label-auction-info">
-          <span class="triage-label-simple-code">${escapeHtml(item.code || "-")}</span>
+          <div class="triage-label-auction-code-row">
+            <span class="triage-label-simple-code">${escapeHtml(item.code || "-")}</span>
+            ${grade ? `<span class="triage-label-auction-grade">Grade ${escapeHtml(grade)}</span>` : ""}
+          </div>
           <span class="triage-label-auction-desc">${escapeHtml(item.descricao || "")}</span>
         </div>
       </div>

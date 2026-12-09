@@ -2888,6 +2888,24 @@ h3 {
   font-size: 9px;
 }
 
+/* Grade na mesma linha do codigo do laudo: nao aumenta a altura da etiqueta. */
+.triage-label-auction-code-row {
+  align-items: baseline;
+  display: flex;
+  gap: 1.5mm;
+  justify-content: space-between;
+  min-width: 0;
+}
+
+.triage-label-auction-grade {
+  border: 0.3mm solid #000;
+  font-size: 9pt;
+  font-weight: 800;
+  line-height: 1;
+  padding: 0.3mm 0.8mm;
+  white-space: nowrap;
+}
+
 .triage-label-simple-inner.triage-label-auction-inner .label-barcode,
 .triage-label-simple-inner.triage-label-auction-inner .triage-label-empty-barcode {
   height: 6mm;
