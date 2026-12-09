@@ -2888,21 +2888,24 @@ h3 {
   font-size: 9px;
 }
 
-/* Grade na mesma linha do codigo do laudo: nao aumenta a altura da etiqueta. */
+/* Grade embaixo do codigo do laudo: na mesma linha o codigo (LAB-AAAAMMDD-NNNNNN) era cortado. */
 .triage-label-auction-code-row {
-  align-items: baseline;
-  display: flex;
-  gap: 1.5mm;
-  justify-content: space-between;
+  display: grid;
+  gap: 0.6mm;
+  justify-items: start;
   min-width: 0;
 }
 
 .triage-label-auction-grade {
   border: 0.3mm solid #000;
-  font-size: 9pt;
+  box-sizing: border-box;
+  font-size: 8pt;
   font-weight: 800;
   line-height: 1;
+  max-width: 100%;
+  overflow: hidden;
   padding: 0.3mm 0.8mm;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
