@@ -11,7 +11,7 @@ import { createHash, randomBytes } from "node:crypto";
 import bcrypt from "bcryptjs";
 import PDFDocument from "pdfkit";
 import XLSX from "xlsx";
-import { createPublicLaudoHandlers, isPublicHost } from "./public-laudo.js";
+import { createPublicLaudoHandlers, hostOfUrl, isPublicHost, isValidPublicBaseUrl, resolvePublicBaseUrl } from "./public-laudo.js";
 import { buildAuctionReportPdf, buildAuctionReportRows, buildAuctionReportXlsx } from "./auction-report.js";
 import { prepareTriagePhotoExport } from "./triage-photo-export.js";
 import { buildTransferFilesArchive } from "./transfer-files-export.js";
@@ -2502,7 +2502,7 @@ async function loadAuctionReport(req) {
   const lot = await getUserLotDetail(userId, req.params.lotId);
   if (!lot) throw Object.assign(new Error("Lote nao encontrado."), { status: 404 });
   if (!lot.leilao) throw Object.assign(new Error("Este lote nao esta marcado como leilao."), { status: 400 });
-  if (!isPublicHost(new URL(publicBaseUrl(req)).host)) throw Object.assign(new Error(AUCTION_HOST_MESSAGE), { status: 400 });
+  if (!isPublicHost(hostOfUrl(publicBaseUrl(req)))) throw Object.assign(new Error(AUCTION_HOST_MESSAGE), { status: 400 });
   const items = await listLotAuctionTriageItems(userId, lot.id);
   const settings = await getUserTriageTransferSettings(userId);
   const rows = buildAuctionReportRows(items, {
@@ -3873,13 +3873,16 @@ function triageStatusUrl(req, code) {
   return `${req.protocol}://${req.get("host")}/laudo/${encodeURIComponent(code)}`;
 }
 
-// Base dos links impressos (QR de leilao). Em host publico sempre https: etiqueta impressa com http:// nao tem conserto.
+let warnedInvalidPublicBaseUrl = false;
+
+// Base dos links impressos (QR de leilao). PUBLIC_BASE_URL invalida e ignorada, com um aviso so.
 function publicBaseUrl(req) {
-  const configured = String(process.env.PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
-  if (configured) return configured;
-  const host = req.get("host");
-  const scheme = isPublicHost(host) ? "https" : req.protocol;
-  return `${scheme}://${host}`;
+  const configured = String(process.env.PUBLIC_BASE_URL || "").trim();
+  if (configured && !isValidPublicBaseUrl(configured) && !warnedInvalidPublicBaseUrl) {
+    warnedInvalidPublicBaseUrl = true;
+    console.warn("PUBLIC_BASE_URL invalida, ignorada.");
+  }
+  return resolvePublicBaseUrl({ configured, host: req.get("host") || "", protocol: req.protocol });
 }
 
 function publicLaudoUrl(req, token) {
@@ -3961,7 +3964,7 @@ async function withTriageQrData(req, value, { includeHistory = false, includeTra
   if (value.leilao === true && value.publicToken) {
     const publicUrl = publicLaudoUrl(req, value.publicToken);
     let auctionPrintBlock = "";
-    if (!isPublicHost(new URL(publicBaseUrl(req)).host)) auctionPrintBlock = AUCTION_HOST_MESSAGE;
+    if (!isPublicHost(hostOfUrl(publicBaseUrl(req)))) auctionPrintBlock = AUCTION_HOST_MESSAGE;
     else if (value.status === "diagnosticado" && !value.hasDiagnosisPhoto && !value.diagnosisPhoto) auctionPrintBlock = AUCTION_PHOTO_MESSAGE;
     auctionFields = {
       publicUrl,

@@ -42,14 +42,48 @@ export function decodeLaudoPhoto(photo) {
   return { contentType, buffer };
 }
 
+const LOCAL_SUFFIXES = [".localhost", ".local", ".lan", ".internal", ".home", ".localdomain", ".test"];
+
 export function isPublicHost(host) {
   let value = String(host ?? "").trim().toLowerCase();
   if (!value) return false;
   if (value.startsWith("[")) return false; // IPv6 puro, como [::1]
+  if ((value.match(/:/g) || []).length > 1) return false; // IPv6 sem colchetes
   value = value.replace(/:\d+$/, "");
-  if (!value || value === "localhost" || value.endsWith(".localhost")) return false;
+  if (!value || value === "localhost") return false;
+  if (!value.includes(".")) return false; // nome de rede local: servidor, pc-joao
+  if (LOCAL_SUFFIXES.some((suffix) => value.endsWith(suffix))) return false;
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) return false; // IP puro (127.*, 10.*, 192.168.*, 172.16-31.*, outros)
   return true;
+}
+
+// PUBLIC_BASE_URL so vale como URL http(s) completa; sem esquema ou com outro protocolo, e ignorada.
+export function isValidPublicBaseUrl(configured) {
+  const value = String(configured ?? "").trim();
+  if (!value) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+// Base dos links impressos. Em host publico sempre https: etiqueta impressa com http:// nao tem conserto.
+export function resolvePublicBaseUrl({ configured = "", host = "", protocol = "https" } = {}) {
+  if (isValidPublicBaseUrl(configured)) return String(configured).trim().replace(/\/+$/, "");
+  const cleanHost = String(host ?? "").trim();
+  const scheme = isPublicHost(cleanHost) ? "https" : String(protocol || "http").replace(/:$/, "");
+  return `${scheme}://${cleanHost}`;
+}
+
+// Host de uma base de URL, sem nunca lancar erro.
+export function hostOfUrl(url) {
+  try {
+    return new URL(String(url ?? "")).host;
+  } catch {
+    return "";
+  }
 }
 
 function formatDate(value) {

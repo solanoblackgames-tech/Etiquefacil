@@ -5,7 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 
-async function withStore(lots, run) {
+async function withStore(lots, run, extra = {}) {
   const originalCwd = process.cwd();
   const originalDatabaseUrl = process.env.DATABASE_URL;
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "etiquefacil-leilao-lote-"));
@@ -19,6 +19,7 @@ async function withStore(lots, run) {
       users: [{ id: "owner-1", name: "Dono", email: "d@example.com" }],
       lots: lots.map((lot) => ({ userId: "owner-1", createdAt: "2026-12-01T00:00:00.000Z", ...lot })),
       products: [],
+      ...extra,
       rzItems: [],
       scans: [],
       labels: []
@@ -72,4 +73,34 @@ test("lote de outra conta nao e encontrado", async () => {
   await withStore([{ id: "A", nomeArquivo: "Lote A", prefixoSku: "LEI01" }], async ({ updateUserLotAuction }) => {
     await assert.rejects(() => updateUserLotAuction("owner-2", "A", true), /Lote nao encontrado\./);
   });
+});
+
+test("recusa marcar lote de leilao sem prefixo de SKU", async () => {
+  await withStore([{ id: "A", nomeArquivo: "Lote A", prefixoSku: "  " }], async ({ updateUserLotAuction }) => {
+    await assert.rejects(() => updateUserLotAuction("owner-1", "A", true), { message: "Lote de leilao precisa de prefixo de SKU." });
+  });
+});
+
+test("recusa desmarcar lote que ja tem item de leilao promovido", async () => {
+  const extra = {
+    products: [{ id: "p1", userId: "owner-1", lotId: "A", sku: "LEI010001", createdAt: "2026-12-01T00:00:00.000Z" }],
+    triageItems: [{ id: "t1", userId: "owner-1", code: "LAB-20261201-000001", sku: "lei010001", leilao: true, publicToken: "abcdefghijklmnopqrstuv", createdAt: "2026-12-01T00:00:00.000Z" }]
+  };
+  await withStore([{ id: "A", nomeArquivo: "Lote A", prefixoSku: "LEI01", leilao: true }], async ({ updateUserLotAuction }) => {
+    await assert.rejects(
+      () => updateUserLotAuction("owner-1", "A", false),
+      (error) => error.status === 409 && error.message === "Este lote ja tem itens de leilao com laudo publico e nao pode ser desmarcado."
+    );
+  }, extra);
+});
+
+test("desmarca lote sem item promovido mesmo com item de triagem comum", async () => {
+  const extra = {
+    products: [{ id: "p1", userId: "owner-1", lotId: "A", sku: "LEI010001", createdAt: "2026-12-01T00:00:00.000Z" }],
+    triageItems: [{ id: "t1", userId: "owner-1", code: "LAB-20261201-000001", sku: "LEI010001", leilao: false, publicToken: "", createdAt: "2026-12-01T00:00:00.000Z" }]
+  };
+  await withStore([{ id: "A", nomeArquivo: "Lote A", prefixoSku: "LEI01", leilao: true }], async ({ updateUserLotAuction }) => {
+    const lot = await updateUserLotAuction("owner-1", "A", false);
+    assert.equal(lot.leilao, false);
+  }, extra);
 });

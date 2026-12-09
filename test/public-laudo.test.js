@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   decodeLaudoPhoto,
+  hostOfUrl,
   isPublicHost,
   listLaudoPhotos,
   renderPublicLaudoHtml,
-  renderPublicLaudoNotFoundHtml
+  renderPublicLaudoNotFoundHtml,
+  resolvePublicBaseUrl
 } from "../src/public-laudo.js";
 
 const JPEG = "data:image/jpeg;base64,/9j/";
@@ -58,7 +60,18 @@ test("nao encontrado", () => {
 test("hosts", () => {
   assert.equal(isPublicHost("etiquefacil.com.br"), true);
   assert.equal(isPublicHost("app.etiquefacil.com.br:443"), true);
-  for (const h of ["localhost:3000", "foo.localhost", "192.168.0.10", "10.0.0.5:8080", "127.0.0.1", "172.20.1.1", "[::1]", "[::1]:3000", "8.8.8.8", ""]) assert.equal(isPublicHost(h), false, h);
+  for (const h of ["localhost:3000", "foo.localhost", "192.168.0.10", "10.0.0.5:8080", "127.0.0.1", "172.20.1.1", "[::1]", "[::1]:3000", "8.8.8.8", "",
+    "servidor", "pc-joao", "servidor:3000", "pc-joao:8080", "nas.local", "x.lan:3000", "app.internal", "casa.home", "host.localdomain", "app.test", "::1", "fe80::1",
+    "172.31.0.1", "172.15.0.1"]) assert.equal(isPublicHost(h), false, h);
+  for (const h of ["10.example.com"]) assert.equal(isPublicHost(h), true, h);
+});
+
+test("resolvePublicBaseUrl", () => {
+  assert.equal(resolvePublicBaseUrl({ configured: "etiquefacil.com.br", host: "app.etiquefacil.com.br", protocol: "http" }), "https://app.etiquefacil.com.br");
+  assert.equal(resolvePublicBaseUrl({ configured: "https://x.com.br/", host: "y.com.br", protocol: "https" }), "https://x.com.br");
+  assert.equal(resolvePublicBaseUrl({ configured: "", host: "etiquefacil.com.br", protocol: "http" }), "https://etiquefacil.com.br");
+  assert.equal(resolvePublicBaseUrl({ configured: "ftp://x.com.br", host: "localhost:3000", protocol: "http" }), "http://localhost:3000");
+  assert.equal(hostOfUrl("://quebrada"), "");
 });
 
 import { createPublicLaudoHandlers } from "../src/public-laudo.js";

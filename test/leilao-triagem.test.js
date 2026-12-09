@@ -101,3 +101,54 @@ test("busca por token", async () => {
     assert.equal(await store.getTriageItemByPublicToken(item.publicToken.toUpperCase()), null);
   });
 });
+
+test("publicTokenFromScan extrai o token de URL com ou sem esquema e barra final", async () => {
+  await withStore(async (store) => {
+    const token = "AbCdEfGhIjKlMnOpQrStUv";
+    assert.equal(store.publicTokenFromScan(`https://etiquefacil.com.br/p/${token}`), token);
+    assert.equal(store.publicTokenFromScan(`etiquefacil.com.br/p/${token}/`), token);
+    assert.equal(store.publicTokenFromScan(`https://x.com.br/p/${token}?a=1`), token);
+    assert.equal(store.publicTokenFromScan("https://x.com.br/p/curto"), "");
+    assert.equal(store.publicTokenFromScan(token), "");
+    assert.equal(store.publicTokenFromScan(""), "");
+  });
+});
+
+test("URL do QR bipada no SKU devolve o item existente e nao cria outro", async () => {
+  await withStore(async (store) => {
+    const item = await create(store, "LEI010001");
+    const again = await create(store, `https://etiquefacil.com.br/p/${item.publicToken}`);
+    assert.equal(again.code, item.code);
+    assert.equal(again.scanned, true);
+    const db = await store.readDb();
+    assert.equal(db.triageItems.length, 1);
+    const found = await store.lookupTriageItemByScan("owner-1", `etiquefacil.com.br/p/${item.publicToken}/`);
+    assert.equal(found.code, item.code);
+    // token de outra conta nao acha nada
+    assert.equal(await store.lookupTriageItemByScan("owner-2", `https://etiquefacil.com.br/p/${item.publicToken}`), null);
+    await assert.rejects(
+      () => store.createTriageItem({ userId: "owner-2", createdByUserId: "owner-2", payload: { sku: `https://etiquefacil.com.br/p/${item.publicToken}` } }),
+      /nao um SKU/
+    );
+    assert.equal((await store.readDb()).triageItems.length, 1);
+  });
+});
+
+test("URL do QR adiciona o item certo no agrupamento de leilao", async () => {
+  await withStore(async (store) => {
+    const item = await create(store, "LEI010001");
+    const db = await store.readDb();
+    Object.assign(db.triageItems[0], { status: "diagnosticado", destination: "LEILAO", diagnosisCondition: "OK", diagnosis: "Ok" });
+    await store.writeDb(db);
+    const grouping = await store.createTransferLot({ userId: "owner-1", descricao: "Leilao", type: "leilao" });
+    const result = await store.scanTransferLot({ userId: "owner-1", transferLotId: grouping.id, code: `https://etiquefacil.com.br/p/${item.publicToken}` });
+    assert.equal(result.lot.totalSkus, 1);
+    const after = await store.readDb();
+    assert.deepEqual(after.transferItems.filter((row) => row.transferLotId === grouping.id).map((row) => row.triageItemId), [item.id]);
+    const other = await store.createTransferLot({ userId: "owner-1", descricao: "Outro", type: "leilao" });
+    await assert.rejects(
+      () => store.scanTransferLot({ userId: "owner-1", transferLotId: other.id, code: "https://etiquefacil.com.br/p/AAAAAAAAAAAAAAAAAAAAAA" }),
+      /Produto nao encontrado/
+    );
+  });
+});
