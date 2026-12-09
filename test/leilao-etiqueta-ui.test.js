@@ -84,3 +84,11 @@ test("etiqueta de leilao traz o code39 do SKU acima do texto do SKU", () => {
   assert.ok(noSku.includes("triage-label-empty-barcode"));
   assert.ok(!empty.calls.code39.includes(""));
 });
+
+test("etiqueta de leilao mostra a grade avaliada", () => {
+  const { triageLabelAuctionMarkup } = load(["triageLabelAuctionMarkup"]);
+  const html = triageLabelAuctionMarkup({ ...item, gradeAvaliada: "B" });
+  assert.match(html, /triage-label-auction-grade[^>]*>Grade B</);
+  assert.ok(!triageLabelAuctionMarkup({ ...item, gradeAvaliada: "" }).includes("triage-label-auction-grade"));
+  assert.ok(triageLabelAuctionMarkup({ ...item, gradeAvaliada: "<A>" }).includes("Grade &lt;A>"));
+});
