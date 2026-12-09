@@ -3046,6 +3046,24 @@ function auctionLotError(message, status) {
   return error;
 }
 
+// Antes de criar um lote ja marcado como leilao: o prefixo nao pode estar em nenhum lote da conta.
+export async function assertAuctionSkuPrefixFree(userId, skuPrefix) {
+  await ensureStore();
+  const prefixo = normalizeSkuPrefix(skuPrefix);
+  if (!prefixo) throw auctionLotError(AUCTION_LOT_NO_PREFIX_MESSAGE, 400);
+  if (hasPostgres()) {
+    const conflict = await query(
+      "select nome_arquivo from lots where user_id = $1 and upper(btrim(coalesce(prefixo_sku, ''))) = $2 limit 1",
+      [userId, prefixo]
+    );
+    if (conflict.rows.length) throw auctionPrefixConflict(prefixo, conflict.rows[0].nome_arquivo);
+    return;
+  }
+  const db = await readDb();
+  const other = (db.lots || []).find((item) => item.userId === userId && normalizeSkuPrefix(item.prefixoSku) === prefixo);
+  if (other) throw auctionPrefixConflict(prefixo, other.nomeArquivo);
+}
+
 // Lote de leilao precisa de prefixo de SKU exclusivo na conta: o SKU do item aponta para um unico lote.
 export async function updateUserLotAuction(userId, lotId, leilao) {
   await ensureStore();

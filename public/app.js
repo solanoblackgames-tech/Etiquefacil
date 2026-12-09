@@ -2921,7 +2921,7 @@ function applyUserPermissions(user) {
   document.querySelectorAll(".sync-shortcut").forEach((button) => button.classList.toggle("hidden", operator));
   document.querySelector('[data-profile-section="help"]')?.classList.remove("hidden");
   document.querySelector('[data-profile-section="dashboard"]')?.classList.toggle("hidden", user.role !== "owner");
-  document.querySelector('[data-profile-section="entries"]')?.classList.toggle("hidden", operator);
+  document.querySelector('[data-profile-section="entries"]')?.classList.toggle("hidden", user.role !== "owner" && user.role !== "account_admin");
   document.querySelector('[data-profile-section="sync"]')?.classList.toggle("hidden", operator);
   document.querySelector('[data-profile-section="conferenceSettings"]')?.classList.toggle("hidden", operator);
   document.querySelector('[data-profile-section="triageRules"]')?.classList.toggle("hidden", operator || !user.triageAccess);
@@ -4213,11 +4213,12 @@ function getBlingCallbackMessage() {
 }
 
 function setProfileSection(section = "entries") {
-  if (["operator", "account_admin"].includes(state.user?.role) && !canViewOperatorStats()) section = "help";
+  const adminEntries = state.user?.role === "account_admin" && section === "entries";
+  if (["operator", "account_admin"].includes(state.user?.role) && !canViewOperatorStats() && !adminEntries) section = "help";
   if (section === "operators" && !canViewOperatorStats()) section = isOwnerUser() ? "entries" : "";
   if (section === "triageStats" && !canViewTriageStats()) section = canViewOperatorStats() ? "operators" : "";
   if (section === "triageRules" && (!isOwnerUser() || !state.user?.triageAccess)) section = "entries";
-  if (["operator", "account_admin"].includes(state.user?.role) && !["help", "operators", "triageStats"].includes(section)) {
+  if (["operator", "account_admin"].includes(state.user?.role) && !["help", "operators", "triageStats"].includes(section) && !adminEntries) {
     section = canViewOperatorStats() ? "operators" : "help";
   }
   if (!section) return;

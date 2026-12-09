@@ -194,6 +194,7 @@ import {
   updateLotProduct,
   updateUserLotDetails,
   updateUserLotAuction,
+  assertAuctionSkuPrefixFree,
   updateUserLotOperatorVisibility,
   isUserLotHiddenFromOperators,
   updateOperatorTriageAccess,
@@ -2282,9 +2283,17 @@ app.delete("/api/integrations/bling", requireAuth, requireOwner, async (req, res
   }
 });
 
-app.post("/api/lots/unified", requireAuth, requireOwner, upload.single("file"), async (req, res) => {
+app.post("/api/lots/unified", requireAuth, requireAccountManager, upload.single("file"), async (req, res) => {
   try {
     const classMode = req.body.lotMode === "classes";
+    const isOwnerSession = (req.session.user?.role || (req.session.user?.parentUserId ? "operator" : "owner")) === "owner";
+    if (classMode && !isOwnerSession) return res.status(403).json({ error: "Acesso restrito ao usuario principal." });
+    const leilaoOnCreate = !classMode && ["1", "true", "on"].includes(String(req.body.leilao || "").trim().toLowerCase());
+    const markAuctionOnCreate = async (lot) => {
+      if (!leilaoOnCreate) return lot;
+      await updateUserLotAuction(workspaceUserId(req), lot.id, true);
+      return { ...lot, leilao: true };
+    };
     if (classMode && !req.session.user.privateClassesAccess) return res.status(403).json({ error: "Lote por classe nao liberado para esta conta." });
     if (classMode && req.file) throw new Error("O lote por classe usa etiquetas A/B e deve ser criado sem planilha.");
     const name = String(req.body.name || "").trim() || `Lote de entrada ${new Date().toLocaleDateString("pt-BR")}`;
@@ -2304,6 +2313,7 @@ app.post("/api/lots/unified", requireAuth, requireOwner, upload.single("file"), 
       throw new Error("Informe o custo fixo unitario.");
     }
 
+    if (leilaoOnCreate) await assertAuctionSkuPrefixFree(workspaceUserId(req), skuPrefix);
     if (!req.file) {
       const lot = await createDiverseLot({
         userId: workspaceUserId(req),
@@ -2322,7 +2332,7 @@ app.post("/api/lots/unified", requireAuth, requireOwner, upload.single("file"), 
         lot.supplierSync = supplierSync;
         return res.json({ lot, mode: "classes", supplierSync });
       }
-      return res.json({ lot, mode: "empty" });
+      return res.json({ lot: await markAuctionOnCreate(lot), mode: "empty" });
     }
 
     const imported = await importUnifiedLotWorkbook(req.file.buffer, {
@@ -2353,7 +2363,7 @@ app.post("/api/lots/unified", requireAuth, requireOwner, upload.single("file"), 
         costPercent,
         suggestions: imported.suggestions
       });
-      return res.json({ lot, mode: "suggestions" });
+      return res.json({ lot: await markAuctionOnCreate(lot), mode: "suggestions" });
     }
 
     applyNcmByCategory(imported, await getUserConferenceSettings(workspaceUserId(req)));
@@ -2368,7 +2378,7 @@ app.post("/api/lots/unified", requireAuth, requireOwner, upload.single("file"), 
       costMode,
       costPercent
     });
-    res.json({ lot, mode: imported.suggestions.length ? "mixed" : "planned" });
+    res.json({ lot: await markAuctionOnCreate(lot), mode: imported.suggestions.length ? "mixed" : "planned" });
   } catch (error) {
     sendError(res, error);
   }
@@ -2490,7 +2500,7 @@ app.patch("/api/lots/:lotId/operator-visibility", requireAuth, requireOwner, asy
   }
 });
 
-app.patch("/api/lots/:lotId/auction", requireAuth, requireOwner, async (req, res) => {
+app.patch("/api/lots/:lotId/auction", requireAuth, requireAccountManager, async (req, res) => {
   try {
     const lot = await updateUserLotAuction(workspaceUserId(req), req.params.lotId, req.body?.leilao === true);
     res.json({ lot });
@@ -3646,6 +3656,13 @@ async function requireAdmin(req, res, next) {
   } catch (error) {
     sendError(res, error);
   }
+}
+
+// Usuario principal ou administrador da conta: so para criar lote e marcar leilao.
+function requireAccountManager(req, res, next) {
+  const role = req.session.user?.role || (req.session.user?.parentUserId ? "operator" : "owner");
+  if (role !== "owner" && role !== "account_admin") return res.status(403).json({ error: "Acesso restrito ao usuario principal ou administrador da conta." });
+  next();
 }
 
 function requireOwner(req, res, next) {
