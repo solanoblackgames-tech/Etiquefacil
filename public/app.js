@@ -10232,6 +10232,7 @@ async function downloadAuctionReport(lot, button) {
 }
 
 async function toggleLotAuction(lot, button) {
+  if (!lot.leilao && !confirm("Marcar como lote de leilao? Os itens deste lote passam a exigir foto no laudo, nao transferem deposito no Bling e imprimem a etiqueta de leilao. Itens ja promovidos nao voltam atras.")) return;
   if (button) button.disabled = true;
   try {
     const response = await api(`/api/lots/${encodeURIComponent(lot.id)}/auction`, {
@@ -14212,6 +14213,7 @@ function triageLabelAuctionMarkup(item = {}) {
   return `
     <div class="triage-label-simple-inner triage-label-auction-inner">
       <img class="triage-label-qr" src="${escapeHtml(item.publicQrDataUrl || "")}" alt="QR Code laudo ${escapeHtml(item.code)}" />
+      ${sku ? code39Svg(sku) : '<div class="triage-label-empty-barcode"></div>'}
       <strong>${escapeHtml(sku || "-")}</strong>
       ${ean ? `<div class="triage-label-auction-ean">${eanBarcode}<span>${escapeHtml(ean)}</span></div>` : ""}
       <span class="triage-label-simple-code">${escapeHtml(item.code || "-")}</span>
@@ -14285,7 +14287,9 @@ function renderTriageDetail(item, { openEdit = false, focusSelector = null } = {
   const deleteButton = item.canDelete
     ? `<button type="button" class="danger ghost" data-delete-triage-item>Excluir etiqueta</button>`
     : "";
-  const printButton = canPrintTriageLabel(item)
+  const printButton = canPrintTriageLabel(item) && item.leilao
+    ? `<button type="button" data-print-triage-label="simple">Etiqueta de leilao</button>`
+    : canPrintTriageLabel(item)
     ? `<button type="button" data-print-triage-label="simple">Simples 60x40</button><button type="button" data-print-triage-label="complete">Completa 100x150</button>`
     : "";
   detail.classList.remove("empty");
@@ -14793,7 +14797,12 @@ async function handleTriageDetailSubmit(event) {
     const code = form.dataset.triageCode || state.selectedTriageCode;
     const formData = new FormData(form);
     formData.delete("diagnosisPhotoFile");
-    formData.set("diagnosisPhoto", await readTriageDiagnosisPhoto(form));
+    const diagnosisPhoto = await readTriageDiagnosisPhoto(form);
+    formData.set("diagnosisPhoto", diagnosisPhoto);
+    const currentItem = state.triageItems.find((candidate) => candidate.code === code);
+    if (currentItem?.leilao && !String(diagnosisPhoto || "").trim() && !currentItem.hasDiagnosisPhoto && !currentItem.diagnosisPhoto) {
+      throw new Error("Item de leilao precisa da foto do teste.");
+    }
     const response = await api(`/api/triage/items/${encodeURIComponent(code)}/diagnosis`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },

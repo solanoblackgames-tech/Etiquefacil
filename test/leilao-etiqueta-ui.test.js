@@ -71,5 +71,16 @@ test("ean de 13 digitos usa ean13", () => {
   const ctx = load(["triageLabelAuctionMarkup"]);
   ctx.triageLabelAuctionMarkup(item);
   assert.deepEqual(ctx.calls.ean13, ["7891234567895"]);
-  assert.equal(ctx.calls.code39.length, 0);
+  assert.deepEqual(ctx.calls.code39, ["SKU-LEI-1"]); // so o SKU; o EAN valido nao usa code39
+});
+
+test("etiqueta de leilao traz o code39 do SKU acima do texto do SKU", () => {
+  const ctx = load(["triageLabelAuctionMarkup"]);
+  const html = ctx.triageLabelAuctionMarkup(item);
+  assert.ok(ctx.calls.code39.includes("SKU-LEI-1"));
+  assert.ok(html.indexOf("<svg>C39:SKU-LEI-1</svg>") < html.indexOf("<strong>SKU-LEI-1</strong>"));
+  const empty = load(["triageLabelAuctionMarkup"]);
+  const noSku = empty.triageLabelAuctionMarkup({ ...item, sku: "" });
+  assert.ok(noSku.includes("triage-label-empty-barcode"));
+  assert.ok(!empty.calls.code39.includes(""));
 });
