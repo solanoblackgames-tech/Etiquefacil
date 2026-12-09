@@ -10153,6 +10153,7 @@ function renderLotPreview(lot) {
         </div>
         <div class="heading-actions">
           ${canManage ? `<button type="button" class="ghost" id="toggleLotAuctionButton">${lot.leilao ? "Desmarcar leilao" : "Marcar como leilao"}</button>` : ""}
+          ${lot.leilao ? `<button type="button" class="ghost" id="auctionReportButton">Relatorio do leilao</button>` : ""}
           ${canManage ? `<button type="button" class="ghost" id="toggleLotOperatorVisibilityButton">${lot.ocultoOperadores ? "Mostrar aos operadores" : "Ocultar dos operadores"}</button>` : ""}
           <button type="button" id="openLotButton">Abrir lote</button>
         </div>
@@ -10184,9 +10185,50 @@ function renderLotPreview(lot) {
   `;
   $("#openLotButton").addEventListener("click", () => selectLot(lot.id));
   $("#toggleLotAuctionButton")?.addEventListener("click", (event) => toggleLotAuction(lot, event.currentTarget));
+  $("#auctionReportButton")?.addEventListener("click", (event) => downloadAuctionReport(lot, event.currentTarget));
   $("#toggleLotOperatorVisibilityButton")?.addEventListener("click", (event) => toggleLotOperatorVisibility(lot, event.currentTarget));
   bindBulkLotEditor(lot, detail);
   if (lot.classMode) refreshPrivateClasses(detail, lot);
+}
+
+// Baixa a planilha e o PDF do lote de leilao. Erro (lote sem marca, host nao publico) aparece na mensagem do detalhe.
+async function downloadAuctionReport(lot, button) {
+  const message = $("#downloadMessage");
+  if (message) message.textContent = "";
+  if (button) button.disabled = true;
+  try {
+    const files = [];
+    for (const ext of ["xlsx", "pdf"]) {
+      const response = await sessionFetch(`/api/lots/${encodeURIComponent(lot.id)}/leilao.${ext}`);
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(payload.error || "Nao foi possivel gerar o relatorio do leilao.");
+      }
+      files.push({ ext, blob: await response.blob() });
+    }
+    for (const { ext, blob } of files) {
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = `${String(lot.nomeArquivo || "lote").replace(/[^\w.-]+/g, "_")}-leilao.${ext}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    }
+    if (message) {
+      message.style.color = "#0f766e";
+      message.textContent = "Relatorio do leilao enviado para o navegador (xlsx e pdf).";
+    }
+  } catch (error) {
+    if (message) {
+      message.style.color = "";
+      message.textContent = error.message;
+    } else {
+      alert(error.message);
+    }
+  } finally {
+    if (button) button.disabled = false;
+  }
 }
 
 async function toggleLotAuction(lot, button) {

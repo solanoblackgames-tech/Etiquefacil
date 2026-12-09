@@ -2124,6 +2124,43 @@ export async function ensureTriageItemAuction(userId, code) {
   return getTriageItem(userId, normalized);
 }
 
+// Itens de triagem cujo SKU e de um produto do lote, promovidos a leilao quando cabe. So voltam os de leilao, com foto, em ordem de codigo.
+export async function listLotAuctionTriageItems(userId, lotId) {
+  await ensureStore();
+  const id = String(lotId || "").trim();
+  if (!id) return [];
+  let codes;
+  if (hasPostgres()) {
+    const result = await query(
+      `select t.code
+       from triage_items t
+       where t.user_id = $1 and t.sku <> ''
+         and upper(trim(t.sku)) in (
+           select upper(trim(p.sku)) from products p join lots l on l.id = p.lot_id
+           where l.id = $2 and l.user_id = $1 and trim(p.sku) <> ''
+         )
+       order by t.code`,
+      [userId, id]
+    );
+    codes = result.rows.map((row) => row.code);
+  } else {
+    const db = await readDb();
+    const lot = (db.lots || []).find((candidate) => candidate.id === id && candidate.userId === userId);
+    if (!lot) return [];
+    const skus = new Set((db.products || []).filter((product) => product.lotId === id).map((product) => String(product.sku || "").trim().toUpperCase()).filter(Boolean));
+    codes = (db.triageItems || [])
+      .filter((item) => item.userId === userId && skus.has(String(item.sku || "").trim().toUpperCase()))
+      .map((item) => item.code)
+      .sort();
+  }
+  const items = [];
+  for (const code of codes) {
+    const item = await ensureTriageItemAuction(userId, code);
+    if (item?.leilao === true && item.publicToken) items.push(item);
+  }
+  return items;
+}
+
 // Busca publica: o token e a unica chave, entao so formato exato (22 caracteres, caixa respeitada) consulta o banco.
 export async function getTriageItemByPublicToken(token) {
   const value = String(token ?? "");

@@ -12,6 +12,7 @@ import bcrypt from "bcryptjs";
 import PDFDocument from "pdfkit";
 import XLSX from "xlsx";
 import { createPublicLaudoHandlers, isPublicHost } from "./public-laudo.js";
+import { buildAuctionReportPdf, buildAuctionReportRows, buildAuctionReportXlsx } from "./auction-report.js";
 import { prepareTriagePhotoExport } from "./triage-photo-export.js";
 import { buildTransferFilesArchive } from "./transfer-files-export.js";
 import QRCode from "qrcode";
@@ -204,6 +205,7 @@ import {
   updateOperatorViewCostPriceAccess,
   updateOperatorForOwner,
   ensureTriageItemAuction,
+  listLotAuctionTriageItems,
   updateTriageDiagnosis,
   updateTriageItemDetails,
   updateTriageSale,
@@ -2489,6 +2491,44 @@ app.patch("/api/lots/:lotId/auction", requireAuth, requireOwner, async (req, res
   try {
     const lot = await updateUserLotAuction(workspaceUserId(req), req.params.lotId, req.body?.leilao === true);
     res.json({ lot });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// Relatorio do lote de leilao (xlsx e pdf): mesmas linhas, links publicos dos laudos.
+async function loadAuctionReport(req) {
+  const userId = workspaceUserId(req);
+  const lot = await getUserLotDetail(userId, req.params.lotId);
+  if (!lot) throw Object.assign(new Error("Lote nao encontrado."), { status: 404 });
+  if (!lot.leilao) throw Object.assign(new Error("Este lote nao esta marcado como leilao."), { status: 400 });
+  if (!isPublicHost(new URL(publicBaseUrl(req)).host)) throw Object.assign(new Error(AUCTION_HOST_MESSAGE), { status: 400 });
+  const items = await listLotAuctionTriageItems(userId, lot.id);
+  const settings = await getUserTriageTransferSettings(userId);
+  const rows = buildAuctionReportRows(items, {
+    publicUrlFor: (token) => publicLaudoUrl(req, token),
+    diagnosisLabelFor: (item) => findTriageDiagnosisOption(settings, item.diagnosisCondition)?.label || item.diagnosisCondition || ""
+  });
+  return { lot, items, rows };
+}
+
+app.get("/api/lots/:lotId/leilao.xlsx", requireAuth, requireTriageAccess, async (req, res) => {
+  try {
+    const { lot, rows } = await loadAuctionReport(req);
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="${safeFileName(lot.nomeArquivo)}-leilao.xlsx"`);
+    res.send(buildAuctionReportXlsx(lot.nomeArquivo, rows));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+app.get("/api/lots/:lotId/leilao.pdf", requireAuth, requireTriageAccess, async (req, res) => {
+  try {
+    const { lot, rows, items } = await loadAuctionReport(req);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${safeFileName(lot.nomeArquivo)}-leilao.pdf"`);
+    res.send(await buildAuctionReportPdf(lot.nomeArquivo, rows, items));
   } catch (error) {
     sendError(res, error);
   }
