@@ -66,3 +66,10 @@ test("triageLabelMarkup usa leilao", () => {
   const plain = triageLabelMarkup({ ...item, leilao: false });
   assert.ok(plain.includes("SIMPLES-COMUM") && plain.includes("COMPLETA-COMUM"));
 });
+
+test("ean de 13 digitos usa ean13", () => {
+  const ctx = load(["triageLabelAuctionMarkup"]);
+  ctx.triageLabelAuctionMarkup(item);
+  assert.deepEqual(ctx.calls.ean13, ["7891234567895"]);
+  assert.equal(ctx.calls.code39.length, 0);
+});

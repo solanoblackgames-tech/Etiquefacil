@@ -14165,7 +14165,7 @@ function triageLabelCompleteMarkup(item = {}) {
 // Etiqueta de leilao: QR do laudo publico, SKU, EAN e codigo. Sem preco, sem destino, sem operador.
 function triageLabelAuctionMarkup(item = {}) {
   const ean = String(item.ean || "").trim();
-  const eanBarcode = /^d{13}$/.test(ean) ? ean13Svg(ean) : code39Svg(ean);
+  const eanBarcode = /^\d{13}$/.test(ean) ? ean13Svg(ean) : code39Svg(ean);
   const sku = item.sku || "";
   return `
     <div class="triage-label-simple-inner triage-label-auction-inner">

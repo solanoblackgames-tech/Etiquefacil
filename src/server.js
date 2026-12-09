@@ -3893,11 +3893,8 @@ async function withTriageQrData(req, value, { includeHistory = false, includeTra
   if (Array.isArray(value)) return Promise.all(value.map((item) => withTriageQrData(req, item, { includeHistory, includeTransfer })));
   // Promocao a leilao so para um item (detalhe, criacao, laudo, impressao); nunca na lista da fila.
   if (value && !value.leilao) {
-    try {
-      value = (await ensureTriageItemAuction(workspaceUserId(req), value.code)) || value;
-    } catch (error) {
-      console.warn("Nao foi possivel verificar leilao do item:", error.message);
-    }
+    const promoted = await ensureTriageItemAuction(workspaceUserId(req), value.code);
+    if (promoted?.leilao === true) value = promoted;
   }
   const statusUrl = triageStatusUrl(req, value.code);
   const [operatorUser, createdByUser, diagnosedByUser] = await Promise.all([
