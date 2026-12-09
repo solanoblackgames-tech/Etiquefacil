@@ -10071,6 +10071,7 @@ function renderLots() {
       <span class="muted">${lotMeta}</span>
       ${lot.totalExcessExternal ? `<span class="badge excess">${lot.totalExcessExternal} excedente(s)</span>` : ""}
       ${lot.ocultoOperadores ? '<span class="badge hidden-lot">Oculto para operadores</span>' : ""}
+      ${lot.leilao ? '<span class="badge auction-lot">Lote de leilao</span>' : ""}
     `;
     card.addEventListener("click", () => {
       if (["operator", "account_admin"].includes(state.user?.role)) selectLot(lot.id);
@@ -10151,6 +10152,7 @@ function renderLotPreview(lot) {
           <h2>${escapeHtml(lot.nomeArquivo)}</h2>
         </div>
         <div class="heading-actions">
+          ${canManage ? `<button type="button" class="ghost" id="toggleLotAuctionButton">${lot.leilao ? "Desmarcar leilao" : "Marcar como leilao"}</button>` : ""}
           ${canManage ? `<button type="button" class="ghost" id="toggleLotOperatorVisibilityButton">${lot.ocultoOperadores ? "Mostrar aos operadores" : "Ocultar dos operadores"}</button>` : ""}
           <button type="button" id="openLotButton">Abrir lote</button>
         </div>
@@ -10181,9 +10183,33 @@ function renderLotPreview(lot) {
     </section>
   `;
   $("#openLotButton").addEventListener("click", () => selectLot(lot.id));
+  $("#toggleLotAuctionButton")?.addEventListener("click", (event) => toggleLotAuction(lot, event.currentTarget));
   $("#toggleLotOperatorVisibilityButton")?.addEventListener("click", (event) => toggleLotOperatorVisibility(lot, event.currentTarget));
   bindBulkLotEditor(lot, detail);
   if (lot.classMode) refreshPrivateClasses(detail, lot);
+}
+
+async function toggleLotAuction(lot, button) {
+  if (button) button.disabled = true;
+  try {
+    const response = await api(`/api/lots/${encodeURIComponent(lot.id)}/auction`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ leilao: !lot.leilao })
+    });
+    state.lots = state.lots.map((item) => (item.id === lot.id ? { ...item, leilao: response.lot.leilao } : item));
+    renderLots();
+    if (state.previewLotId === lot.id) renderLotPreview(response.lot);
+  } catch (error) {
+    const message = $("#downloadMessage");
+    if (message) {
+      message.style.color = "";
+      message.textContent = error.message;
+    } else {
+      alert(error.message);
+    }
+    if (button) button.disabled = false;
+  }
 }
 
 async function toggleLotOperatorVisibility(lot, button) {

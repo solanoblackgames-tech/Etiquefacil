@@ -2879,6 +2879,52 @@ export async function updateUserLotOperatorVisibility(userId, lotId, hidden) {
   return summarizeLot(db, lot, true);
 }
 
+function normalizeSkuPrefix(value) {
+  return String(value || "").trim().toUpperCase();
+}
+
+function auctionPrefixConflict(prefixo, other) {
+  const error = new Error(
+    `Lote de leilao precisa de prefixo de SKU exclusivo. O prefixo ${prefixo} ja e usado no lote ${other}.`
+  );
+  error.status = 409;
+  return error;
+}
+
+// Lote de leilao precisa de prefixo de SKU exclusivo na conta: o SKU do item aponta para um unico lote.
+export async function updateUserLotAuction(userId, lotId, leilao) {
+  await ensureStore();
+  const marcar = Boolean(leilao);
+  if (hasPostgres()) {
+    const found = await query("select prefixo_sku from lots where id = $1 and user_id = $2 limit 1", [lotId, userId]);
+    if (!found.rows.length) throw notFound("Lote nao encontrado.");
+    if (marcar) {
+      const prefixo = normalizeSkuPrefix(found.rows[0].prefixo_sku);
+      const conflict = await query(
+        "select nome_arquivo from lots where user_id = $1 and id <> $2 and upper(btrim(coalesce(prefixo_sku, ''))) = $3 limit 1",
+        [userId, lotId, prefixo]
+      );
+      if (conflict.rows.length) throw auctionPrefixConflict(prefixo, conflict.rows[0].nome_arquivo);
+    }
+    await query("update lots set leilao = $3 where id = $1 and user_id = $2", [lotId, userId, marcar]);
+    return getUserLotDetail(userId, lotId);
+  }
+
+  const db = await readDb();
+  const lot = getUserLotFromDb(db, userId, lotId);
+  if (!lot) throw notFound("Lote nao encontrado.");
+  if (marcar) {
+    const prefixo = normalizeSkuPrefix(lot.prefixoSku);
+    const other = db.lots.find(
+      (item) => item.userId === userId && item.id !== lotId && normalizeSkuPrefix(item.prefixoSku) === prefixo
+    );
+    if (other) throw auctionPrefixConflict(prefixo, other.nomeArquivo);
+  }
+  lot.leilao = marcar;
+  await writeDb(db);
+  return summarizeLot(db, lot, true);
+}
+
 export async function isUserLotHiddenFromOperators(userId, lotId) {
   await ensureStore();
   if (hasPostgres()) {
@@ -7491,6 +7537,7 @@ async function ensurePgStore() {
     alter table lots add column if not exists percentual_custo numeric not null default 0;
     alter table lots add column if not exists no_sheet_suggestions jsonb not null default '[]'::jsonb;
     alter table lots add column if not exists oculto_operadores boolean not null default false;
+    alter table lots add column if not exists leilao boolean not null default false;
     alter table products add column if not exists ean text not null default '';
     alter table products add column if not exists ncm text not null default '';
     alter table products add column if not exists data_validade text not null default '';
@@ -7757,6 +7804,11 @@ async function ensurePgLightweightColumns() {
     await query("alter table lots add column if not exists oculto_operadores boolean not null default false");
   } catch (error) {
     console.error("Falha ao garantir coluna lots.oculto_operadores:", error.message);
+  }
+  try {
+    await query("alter table lots add column if not exists leilao boolean not null default false");
+  } catch (error) {
+    console.error("Falha ao garantir coluna lots.leilao:", error.message);
   }
 }
 
@@ -12232,6 +12284,7 @@ function lotFromRow(row) {
     proximoSequencialSku: Number(row.proximo_sequencial_sku),
     noSheetSuggestions: normalizeNoSheetSuggestions(row.no_sheet_suggestions || []),
     ocultoOperadores: Boolean(row.oculto_operadores),
+    leilao: Boolean(row.leilao),
     createdAt: iso(row.created_at)
   };
 }
@@ -12250,6 +12303,7 @@ function lotFromPrefixedRow(row, prefix) {
     proximoSequencialSku: Number(row[`${prefix}proximo_sequencial_sku`]),
     noSheetSuggestions: normalizeNoSheetSuggestions(row[`${prefix}no_sheet_suggestions`] || []),
     ocultoOperadores: Boolean(row[`${prefix}oculto_operadores`]),
+    leilao: Boolean(row[`${prefix}leilao`]),
     createdAt: iso(row[`${prefix}created_at`])
   };
 }

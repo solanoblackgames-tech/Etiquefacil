@@ -189,6 +189,7 @@ import {
   updateNoSheetSuggestions,
   updateLotProduct,
   updateUserLotDetails,
+  updateUserLotAuction,
   updateUserLotOperatorVisibility,
   isUserLotHiddenFromOperators,
   updateOperatorTriageAccess,
@@ -2463,6 +2464,15 @@ app.patch("/api/lots/:lotId", requireAuth, requireOwner, async (req, res) => {
 app.patch("/api/lots/:lotId/operator-visibility", requireAuth, requireOwner, async (req, res) => {
   try {
     const lot = await updateUserLotOperatorVisibility(workspaceUserId(req), req.params.lotId, req.body?.ocultoOperadores === true);
+    res.json({ lot });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+app.patch("/api/lots/:lotId/auction", requireAuth, requireOwner, async (req, res) => {
+  try {
+    const lot = await updateUserLotAuction(workspaceUserId(req), req.params.lotId, req.body?.leilao === true);
     res.json({ lot });
   } catch (error) {
     sendError(res, error);
