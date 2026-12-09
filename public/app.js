@@ -9746,7 +9746,7 @@ async function handleTransferDetailSubmit(event) {
   const input = event.target.querySelector("input[name='code']");
   const button = event.target.querySelector("button");
   // O token do QR publico (/p/<token>) diferencia maiusculas: so os demais codigos vao em maiusculas.
-  const code = //p//i.test(input.value) ? input.value.trim() : normalizeCode(input.value);
+  const code = /\/p\//i.test(input.value) ? input.value.trim() : normalizeCode(input.value);
   input.value = code;
   if (!code) return;
   button.disabled = true;
