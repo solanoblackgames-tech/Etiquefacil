@@ -106,6 +106,7 @@ export async function buildAuctionReportPdf(lotName, rows, items = []) {
     doc.font("Helvetica").text(String(row["DESCRICAO DO LAUDO"] || ""), textX, y + 59, { width: textWidth, height: 24, ellipsis: true });
     if (noPhoto) doc.font("Helvetica-Bold").fillColor("#b91c1c").text("SEM FOTO", textX, y + 86, { width: textWidth, lineBreak: false });
     else doc.font("Helvetica").fillColor("#555555").text(`Fotos: ${row.FOTOS}`, textX, y + 86, { width: textWidth, lineBreak: false });
+    if (row["LINK DO LAUDO"]) doc.font("Helvetica").fontSize(7).fillColor("#555555").text(row["LINK DO LAUDO"], textX, y + 98, { width: textWidth, lineBreak: false, ellipsis: true });
     doc.fillColor("#000000");
     y += cardHeight + gap;
   }

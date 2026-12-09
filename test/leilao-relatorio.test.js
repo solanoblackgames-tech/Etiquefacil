@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import zlib from "node:zlib";
 import XLSX from "xlsx";
 import { buildAuctionReportPdf, buildAuctionReportRows, buildAuctionReportXlsx } from "../src/auction-report.js";
 
@@ -73,6 +74,33 @@ test("pdf gerado", async () => {
   const rows = buildAuctionReportRows(items, helpers);
   const buffer = await buildAuctionReportPdf("Lote 1", rows, items);
   assert.equal(buffer.subarray(0, 4).toString(), "%PDF");
+});
+
+// Texto do PDF: infla os streams do pdfkit e junta os trechos de texto (fonte padrao, strings hex ou literais).
+function pdfText(buffer) {
+  const raw = buffer.toString("latin1");
+  let out = "";
+  for (const match of raw.matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)) {
+    let content;
+    try {
+      content = zlib.inflateSync(Buffer.from(match[1], "latin1")).toString("latin1");
+    } catch {
+      continue;
+    }
+    for (const hex of content.matchAll(/<([0-9a-fA-F]+)>/g)) out += Buffer.from(hex[1], "hex").toString("latin1");
+    for (const lit of content.matchAll(/\(((?:\.|[^\)])*)\)/g)) out += lit[1];
+    out += "\n";
+  }
+  return out;
+}
+
+test("pdf escreve o link do laudo no cartao do item", async () => {
+  const items = [diagnosed()];
+  const rows = buildAuctionReportRows(items, helpers);
+  const link = rows[0]["LINK DO LAUDO"];
+  assert.ok(link);
+  const text = pdfText(await buildAuctionReportPdf("Lote 1", rows, items));
+  assert.ok(text.includes("Relatorio do leilao") && text.includes(link), `link ausente no PDF: ${link}`);
 });
 
 test("itens do lote", async () => {
