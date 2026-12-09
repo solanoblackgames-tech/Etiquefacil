@@ -111,6 +111,7 @@ import {
   getStoreHealth,
   getTriageItem,
   getTriageItemByPublicToken,
+  publicTokenFromScan,
   getTriageStats,
   listTriageStatsItems,
   listTriageStatsRows,
@@ -1681,7 +1682,9 @@ app.get("/api/public/transfer-lots/:transferLotId", requirePublicTransferReceive
 
 app.post("/api/transfer-lots/:transferLotId/scan", requireAuth, requireTransferAccess, async (req, res) => {
   try {
-    const code = String(req.body.code || req.body.codigoMl || "").trim().toUpperCase();
+    const rawCode = String(req.body.code || req.body.codigoMl || "").trim();
+    // O token do QR publico (/p/<token>) diferencia maiusculas: nao pode passar por toUpperCase.
+    const code = publicTokenFromScan(rawCode) ? rawCode : rawCode.toUpperCase();
     await recordOperatorActivity(req.session.user, "scan_transfer", { transferLotId: req.params.transferLotId, code });
     const result = await scanTransferLotWithBlingFallback({
       userId: workspaceUserId(req),

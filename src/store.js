@@ -9925,11 +9925,10 @@ async function scanLaudoIntoBagPg(client, { userId, lot, code, bagSettings }) {
   // lot ja vem travado (for update) pelo chamador
   if (lot.status !== "open") throw new Error(BAG_RELEASED_SCAN_REFUSAL);
   const candidates = triageCodeCandidates(code);
-  const scanToken = publicTokenFromScan(code);
   const itemResult = candidates.length
     ? await client.query(
-      "select * from triage_items where user_id = $1 and (upper(code) = any($2::text[]) or ($3 <> '' and public_token = $3)) order by created_at desc limit 1",
-      [userId, candidates, scanToken]
+      "select * from triage_items where user_id = $1 and upper(code) = any($2::text[]) order by created_at desc limit 1",
+      [userId, candidates]
     )
     : { rows: [] };
   if (!itemResult.rows[0]) throw new Error(BAG_SCAN_LAUDO_ONLY_MESSAGE);
@@ -10502,10 +10501,9 @@ async function findPgTransferProduct(client, userId, code) {
 async function findPgAuctionGroupingTriageProduct(client, userId, code, transferLotId) {
   const candidates = triageCodeCandidates(code);
   if (!candidates.length) return null;
-  const scanToken = publicTokenFromScan(code);
   const result = await client.query(
-    "select * from triage_items where user_id = $1 and (upper(code) = any($2::text[]) or ($3 <> '' and public_token = $3)) order by created_at desc limit 1",
-    [userId, candidates, scanToken]
+    "select * from triage_items where user_id = $1 and upper(code) = any($2::text[]) order by created_at desc limit 1",
+    [userId, candidates]
   );
   if (!result.rows.length) return null;
   const item = triageItemFromRow(result.rows[0]);
