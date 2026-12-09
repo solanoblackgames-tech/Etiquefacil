@@ -104,3 +104,24 @@ test("desmarca lote sem item promovido mesmo com item de triagem comum", async (
     assert.equal(lot.leilao, false);
   }, extra);
 });
+
+test("criar lote ja marcado como leilao exige prefixo livre na conta", async () => {
+  await withStore(
+    [
+      { id: "A", nomeArquivo: "Lote A", prefixoSku: "AMZ06L" },
+      { id: "X", nomeArquivo: "Lote de outra conta", prefixoSku: "LEI99", userId: "owner-2" }
+    ],
+    async (store) => {
+      await assert.rejects(
+        store.assertAuctionSkuPrefixFree("owner-1", " amz06l "),
+        (error) => error.status === 409 && error.message === "Lote de leilao precisa de prefixo de SKU exclusivo. O prefixo AMZ06L ja e usado no lote Lote A."
+      );
+      await assert.rejects(
+        store.assertAuctionSkuPrefixFree("owner-1", "  "),
+        (error) => error.status === 400 && error.message === "Lote de leilao precisa de prefixo de SKU."
+      );
+      await store.assertAuctionSkuPrefixFree("owner-1", "LEI031226");
+      await store.assertAuctionSkuPrefixFree("owner-1", "LEI99");
+    }
+  );
+});
