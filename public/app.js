@@ -9564,6 +9564,7 @@ function renderTransferDetail(lot, { lastCode = "" } = {}) {
       <form id="transferScanForm" class="search-bar" data-transfer-lot-id="${escapeHtml(lot.id)}">
         <input id="transferScanInput" name="code" placeholder="${auction ? "Bipe a etiqueta de triagem ou SKU" : "CD: bipe Codigo ML ou SKU para montar a estrutura"}" autocomplete="off" ${synced || cdLocked ? "disabled" : ""} required />
         <button type="submit" ${synced || cdLocked ? "disabled" : ""}>Adicionar</button>
+        ${synced || cdLocked ? "" : `<button type="button" class="ghost" data-agrupamento-celular="${escapeHtml(lot.id)}">📱 Bipar pelo celular</button>`}
       </form>
       <p id="transferScanMessage" class="message"></p>
       <div class="summary-grid">
@@ -9606,6 +9607,113 @@ function renderTransferDetail(lot, { lastCode = "" } = {}) {
     </section>
   `;
   schedulePrimaryInputFocus(["#transferScanInput"]);
+  syncAgrupamentoCelularRefresh();
+}
+
+// Bipagem pelo celular no agrupamento: pareamento por QR e recarga do detalhe enquanto o celular bipa.
+const AGRUPAMENTO_CELULAR_REFRESH_MS = 5000;
+const AGRUPAMENTO_CELULAR_CONECTAR_MS = 10 * 60_000;
+
+function agrupamentoCelularAtivo() {
+  const pareamento = state.agrupamentoCelular;
+  if (!pareamento || !state.selectedTransferLotId || pareamento.transferLotId !== state.selectedTransferLotId) return false;
+  const tab = $("#transfersTab");
+  if (!tab || tab.classList.contains("hidden")) return false;
+  return $("#transferScanForm")?.dataset.transferLotId === pareamento.transferLotId;
+}
+
+function syncAgrupamentoCelularRefresh() {
+  const pareamento = state.agrupamentoCelular;
+  if (!pareamento) return;
+  if (!agrupamentoCelularAtivo()) {
+    clearInterval(pareamento.refreshTimer);
+    pareamento.refreshTimer = null;
+    return;
+  }
+  if (!pareamento.refreshTimer) pareamento.refreshTimer = setInterval(refreshAgrupamentoCelular, AGRUPAMENTO_CELULAR_REFRESH_MS);
+}
+
+function closeAgrupamentoCelularModal() {
+  document.querySelector(".celular-modal[data-agrupamento-modal]")?.remove();
+}
+
+async function refreshAgrupamentoCelular() {
+  const pareamento = state.agrupamentoCelular;
+  if (!pareamento) return;
+  if (!agrupamentoCelularAtivo()) { syncAgrupamentoCelularRefresh(); return; }
+  if (pareamento.busy || state.transferScanBusy) return;
+  const active = document.activeElement;
+  // Digitando em outro campo do detalhe (ex.: preco do kit): nao re-renderiza por cima.
+  if (active && active.id !== "transferScanInput" && (["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName) || active.isContentEditable)) return;
+  // Algo digitado no campo de bipagem do PC: nao re-renderiza por cima.
+  if ($("#transferScanInput")?.value) return;
+  const transferLotId = pareamento.transferLotId;
+  pareamento.busy = true;
+  try {
+    const response = await api(`/api/transfer-lots/${encodeURIComponent(transferLotId)}`);
+    if (state.agrupamentoCelular !== pareamento || !agrupamentoCelularAtivo() || state.transferScanBusy || !response.lot) return;
+    const assinatura = JSON.stringify(response.lot);
+    if (assinatura === pareamento.assinatura) return;
+    pareamento.assinatura = assinatura;
+    const input = $("#transferScanInput");
+    const hadFocus = document.activeElement === input;
+    const typed = input ? { value: input.value, start: input.selectionStart, end: input.selectionEnd } : null;
+    const messageEl = $("#transferScanMessage");
+    const message = messageEl ? { text: messageEl.textContent, color: messageEl.style.color } : null;
+    state.transferLots = (state.transferLots || []).map((lot) => (lot.id === response.lot.id ? { ...lot, ...response.lot } : lot));
+    renderTransferLots();
+    renderTransferDetail(response.lot);
+    const novo = $("#transferScanInput");
+    if (novo && typed) {
+      novo.value = typed.value;
+      if (hadFocus) {
+        novo.focus();
+        try { novo.setSelectionRange(typed.start, typed.end); } catch { /* campo sem selecao */ }
+      }
+    }
+    const novaMensagem = $("#transferScanMessage");
+    if (novaMensagem && message) { novaMensagem.textContent = message.text; novaMensagem.style.color = message.color; }
+  } catch {
+    // Falha de rede passageira: tenta de novo no proximo ciclo.
+  } finally {
+    pareamento.busy = false;
+  }
+}
+
+async function openAgrupamentoCelular(button) {
+  const transferLotId = button.dataset.agrupamentoCelular || state.selectedTransferLotId;
+  if (!transferLotId) return;
+  const message = $("#transferScanMessage");
+  button.disabled = true;
+  try {
+    let pareamento = state.agrupamentoCelular;
+    if (!pareamento || pareamento.transferLotId !== transferLotId || pareamento.expiraEm <= Date.now() + 30_000) {
+      clearInterval(pareamento?.refreshTimer);
+      const result = await api(`/api/celular/pareamento/agrupamento/${encodeURIComponent(transferLotId)}`, { method: "POST" });
+      pareamento = { transferLotId, token: result.token, url: result.url, expiraEm: result.expiraEm || Date.now() + AGRUPAMENTO_CELULAR_CONECTAR_MS, refreshTimer: null, busy: false, assinatura: "" };
+      state.agrupamentoCelular = pareamento;
+    }
+    closeAgrupamentoCelularModal();
+    const modal = document.createElement("div");
+    modal.className = "celular-modal";
+    modal.dataset.agrupamentoModal = "1";
+    modal.innerHTML = `<div class="celular-modal-box" role="dialog" aria-modal="true">
+      <h3>📱 Bipar pelo celular</h3>
+      <img alt="QR code para bipar pelo celular" width="260" height="260" />
+      <p>Aponte a camera do celular. O QR vale 10 minutos para conectar; depois o celular continua bipando mesmo com este computador fechado.</p>
+      <button type="button" class="ghost" data-agrupamento-celular-fechar>Fechar</button>
+    </div>`;
+    modal.querySelector("img").src = `/api/qr.svg?value=${encodeURIComponent(pareamento.url)}`;
+    modal.addEventListener("click", (event) => {
+      if (event.target === modal || event.target.closest("[data-agrupamento-celular-fechar]")) closeAgrupamentoCelularModal();
+    });
+    document.body.appendChild(modal);
+    syncAgrupamentoCelularRefresh();
+  } catch (error) {
+    if (message) { message.style.color = ""; message.textContent = error.message; }
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function prioritizeTransferItems(items, code) {
@@ -9751,6 +9859,7 @@ async function handleTransferDetailSubmit(event) {
   input.value = code;
   if (!code) return;
   button.disabled = true;
+  state.transferScanBusy = true;
   try {
     const response = await api(`/api/transfer-lots/${encodeURIComponent(transferLotId)}/scan`, {
       method: "POST",
@@ -9767,12 +9876,18 @@ async function handleTransferDetailSubmit(event) {
     $("#transferScanMessage").textContent = error.message;
     input.select();
   } finally {
+    state.transferScanBusy = false;
     button.disabled = false;
     schedulePrimaryInputFocus(["#transferScanInput"]);
   }
 }
 
 async function handleTransferDetailClick(event) {
+  const agrupamentoCelular = event.target.closest("[data-agrupamento-celular]");
+  if (agrupamentoCelular) {
+    await openAgrupamentoCelular(agrupamentoCelular);
+    return;
+  }
   const deleteButton = event.target.closest("[data-transfer-delete]");
   if (deleteButton && state.selectedTransferLotId) {
     if (!confirm("Excluir este item do agrupamento?")) {

@@ -12,6 +12,7 @@ import bcrypt from "bcryptjs";
 import PDFDocument from "pdfkit";
 import XLSX from "xlsx";
 import { pareamentoCelular } from "./celular-pareamento.js";
+import { codigoDoScan, pareamentoAgrupamento, registrarRotasCelularAgrupamento } from "./celular-agrupamento.js";
 import { createPublicLaudoHandlers, hostOfUrl, isPublicHost, isValidPublicBaseUrl, resolvePublicBaseUrl } from "./public-laudo.js";
 import { buildAuctionReportPdf, buildAuctionReportRows, buildAuctionReportXlsx } from "./auction-report.js";
 import { prepareTriagePhotoExport } from "./triage-photo-export.js";
@@ -1029,6 +1030,26 @@ app.get("/api/public/tv/:token", async (req, res) => {
   }
 });
 
+// Celular bipa itens do agrupamento. Registrado antes das rotas /api/celular/:token e /celular/:token.
+registrarRotasCelularAgrupamento(app, {
+  pareamento: pareamentoAgrupamento,
+  requireAuth,
+  requireTransferAccess,
+  workspaceUserId,
+  publicBaseUrl,
+  getTransferLotDetail,
+  scan: scanTransferLotWithBlingFallback,
+  decrement: decrementTransferLotItem,
+  loadUser: async (userId) => {
+    if (userId === ADMIN_USER.id) return ADMIN_USER;
+    return publicUserForId(userId);
+  },
+  hasTransferAccess: async (user) => user.role === "admin" || userHasWorkspaceFeature(user, "transferAccess"),
+  recordActivity: recordOperatorActivity,
+  publicTokenFromScan,
+  sendError
+});
+
 // Celular tira foto do laudo: PC pareia por QR (login), celular so usa o token.
 app.post("/api/celular/pareamento", requireAuth, requireTriageAccess, (req, res) => {
   const { token, expiraEm } = pareamentoCelular.gerar({ userId: req.session.user.id, workspaceUserId: workspaceUserId(req) });
@@ -1721,9 +1742,8 @@ app.get("/api/public/transfer-lots/:transferLotId", requirePublicTransferReceive
 
 app.post("/api/transfer-lots/:transferLotId/scan", requireAuth, requireTransferAccess, async (req, res) => {
   try {
-    const rawCode = String(req.body.code || req.body.codigoMl || "").trim();
-    // O token do QR publico (/p/<token>) diferencia maiusculas: nao pode passar por toUpperCase.
-    const code = publicTokenFromScan(rawCode) ? rawCode : rawCode.toUpperCase();
+    // O token do QR publico (/p/<token>) diferencia maiusculas: codigoDoScan preserva a caixa dele.
+    const code = codigoDoScan(req.body.code || req.body.codigoMl, publicTokenFromScan);
     await recordOperatorActivity(req.session.user, "scan_transfer", { transferLotId: req.params.transferLotId, code });
     const result = await scanTransferLotWithBlingFallback({
       userId: workspaceUserId(req),
