@@ -3234,8 +3234,9 @@ app.post("/api/lots/:lotId/rz/:codigoRz/scan", requireAuth, requireOpenPallet, a
     const userId = workspaceUserId(req);
     const codigoMl = String(req.body.codigoMl || "").trim().toUpperCase();
     if (!codigoMl) throw new Error("Informe o SKU da etiqueta ou Codigo ML.");
-    await recordOperatorActivity(req.session.user, "scan_ml", { lotId: req.params.lotId, codigoRz: req.params.codigoRz, codigoMl });
     const result = await scanLotRz({ userId, lotId: req.params.lotId, codigoRz: req.params.codigoRz, codigoMl });
+    // Com o status, a bipagem que falhou (desconhecido, historico, outro_rz) nao conta como peca nos paineis.
+    await recordOperatorActivity(req.session.user, "scan_ml", { lotId: req.params.lotId, codigoRz: req.params.codigoRz, codigoMl, status: result.scan?.status || "" });
     if (req.body?.autoStockEntry === true && ["ok", "excedente"].includes(result.scan?.status)) {
       const item = await getRzStockMovementItem(userId, req.params.lotId, req.params.codigoRz, codigoMl, result.lot);
       result.bling = await queueScanStockEntry({ userId, lotId: req.params.lotId, codigoRz: req.params.codigoRz, item });
@@ -3328,7 +3329,7 @@ app.post("/api/lots/:lotId/rz/:codigoRz/external-excess", requireAuth, requireOp
   try {
     const userId = workspaceUserId(req);
     const codigoMl = String(req.body.codigoMl || "").trim().toUpperCase();
-    await recordOperatorActivity(req.session.user, "create_external_excess", { lotId: req.params.lotId, codigoRz: req.params.codigoRz, codigoMl });
+    await recordOperatorActivity(req.session.user, "create_external_excess", { lotId: req.params.lotId, codigoRz: req.params.codigoRz, codigoMl, status: "criado" });
     const result = await createExternalExcess({
       userId,
       createdByUserId: req.session.user?.id,
@@ -3359,7 +3360,7 @@ app.post("/api/lots/:lotId/rz/:codigoRz/external-excess/manual", requireAuth, re
   try {
     const userId = workspaceUserId(req);
     const codigoMl = String(req.body.codigoMl || "").trim().toUpperCase();
-    await recordOperatorActivity(req.session.user, "create_manual_product", { lotId: req.params.lotId, codigoRz: req.params.codigoRz, codigoMl });
+    await recordOperatorActivity(req.session.user, "create_manual_product", { lotId: req.params.lotId, codigoRz: req.params.codigoRz, codigoMl, status: "criado" });
     const result = await createManualExternalExcess({
       userId,
       createdByUserId: req.session.user?.id,
