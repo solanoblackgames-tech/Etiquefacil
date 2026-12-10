@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex" />
+  <title>Bipar agrupamento</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, sans-serif; background: #f3f4f6; color: #111827; padding: 16px; transition: background .15s; }
+    body.ok { background: #bbf7d0; }
+    body.erro { background: #fecaca; }
+    main { max-width: 480px; margin: 0 auto; display: grid; gap: 14px; }
+    h1 { font-size: 20px; margin: 0; }
+    .status { padding: 14px; border-radius: 10px; background: #fff; border: 1px solid #d1d5db; font-size: 17px; }
+    .status.ok { border-color: #16a34a; background: #f0fdf4; }
+    .status.erro { border-color: #dc2626; background: #fef2f2; }
+    .botao { display: block; width: 100%; padding: 22px 12px; font-size: 22px; font-weight: 700; text-align: center; border: 0; border-radius: 14px; background: #2563eb; color: #fff; cursor: pointer; }
+    .botao.sec { background: #4b5563; }
+    .botao:disabled { background: #9ca3af; pointer-events: none; }
+    #codigo { width: 100%; padding: 16px; font-size: 20px; border: 2px solid #2563eb; border-radius: 12px; }
+    #digitar { font-size: 16px; color: #2563eb; text-align: center; text-decoration: underline; cursor: pointer; }
+    #msg { min-height: 24px; font-size: 18px; font-weight: 600; }
+    #camera { display: none; gap: 10px; }
+    #camera.aberta { display: grid; }
+    video { width: 100%; border-radius: 12px; background: #000; }
+    ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+    li { display: flex; align-items: center; justify-content: space-between; gap: 10px; background: #fff; border-radius: 10px; padding: 10px; border: 1px solid #e5e7eb; }
+    li.erro { border-color: #dc2626; }
+    li.desfeito span { text-decoration: line-through; color: #6b7280; }
+    li button { padding: 8px 12px; font-size: 15px; border-radius: 8px; border: 1px solid #dc2626; background: #fff; color: #b91c1c; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="titulo">📦 Agrupamento</h1>
+    <div class="status" id="status">Conectando...</div>
+    <input id="codigo" type="text" inputmode="none" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Bipe com o leitor" />
+    <a id="digitar">⌨️ Digitar</a>
+    <button class="botao" id="botaoCamera" type="button" disabled>📷 Câmera</button>
+    <div id="camera">
+      <video id="video" playsinline muted></video>
+      <button class="botao sec" id="fechar" type="button">Fechar câmera</button>
+    </div>
+    <div id="msg"></div>
+    <ul id="lista"></ul>
+  </main>
+  <script>
+    (function () {
+      var token = decodeURIComponent(location.pathname.split("/").filter(Boolean).pop() || "");
+      var base = "/api/celular/agrupamento/" + encodeURIComponent(token);
+      var el = function (id) { return document.getElementById(id); };
+      var statusEl = el("status"), titulo = el("titulo"), campo = el("codigo"), msg = el("msg"), lista = el("lista");
+      var botaoCamera = el("botaoCamera"), cameraBox = el("camera"), video = el("video");
+      var vencido = false, digitando = false, cameraAberta = false, stream = null, timerCamera = null;
+      var fila = [], processando = false, historico = [], audio = null;
+      var REPETIR_MS = 3000, SAIU_QUADRO_MS = 2000, TRAVA_MS = 1500, ultimoVistoEm = {}, aceitoEm = {}, travaAte = 0;
+      var emBag = false;
+      var FORMATOS = ["code_128", "code_39", "ean_13", "ean_8", "upc_a", "upc_e", "qr_code", "data_matrix", "itf"];
+
+      function foco() {
+        if (vencido || cameraAberta) return;
+        if (digitando && document.activeElement === campo) return;
+        campo.focus();
+      }
+      function bip(agudo) {
+        try {
+          var AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return;
+          if (!audio) audio = new AC();
+          if (audio.state === "suspended") audio.resume();
+          var o = audio.createOscillator(), g = audio.createGain();
+          o.frequency.value = agudo ? 1200 : 220;
+          g.gain.value = 0.2;
+          o.connect(g); g.connect(audio.destination);
+          o.start(); o.stop(audio.currentTime + (agudo ? 0.12 : 0.35));
+        } catch (e) { /* sem som */ }
+      }
+      function vibrar(p) { try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) { /* ignora */ } }
+      function resultado(ok, texto) {
+        document.body.className = ok ? "ok" : "erro";
+        msg.textContent = texto;
+        setTimeout(function () { document.body.className = ""; }, 700);
+        if (ok) { vibrar(80); bip(true); } else { vibrar([200, 100, 200]); bip(false); }
+      }
+      function resumo(lot) {
+        if (!lot) return;
+        var bag = !!lot.bagDestination;
+        if (bag !== emBag) { emBag = bag; desenharLista(); }
+        titulo.textContent = "📦 " + (lot.name || "Agrupamento");
+        statusEl.className = "status ok";
+        statusEl.textContent = "Conectado · " + lot.totalQty + " itens";
+      }
+      function expirar(mensagem) {
+        vencido = true; fila = [];
+        statusEl.className = "status erro";
+        statusEl.textContent = mensagem || "QR vencido, gere outro no PC.";
+        campo.disabled = true; botaoCamera.disabled = true;
+        fecharCamera();
+        document.querySelectorAll("li button").forEach(function (b) { b.disabled = true; });
+      }
+      function chamar(caminho, corpo) {
+        var opcoes = corpo ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(corpo) } : { cache: "no-store" };
+        return fetch(base + caminho, opcoes).then(function (r) {
+          return r.json().catch(function () { return {}; }).then(function (d) {
+            if (d.vencido) { expirar(d.error); throw new Error(d.error || "QR vencido. Gere outro no PC."); }
+            if (!r.ok) throw new Error(d.error || "Nao foi possivel concluir.");
+            return d;
+          });
+        });
+      }
+
+      function desenharLista() {
+        lista.textContent = "";
+        var ultimoOk = -1;
+        historico.forEach(function (h, i) { if (ultimoOk < 0 && h.ok && !h.desfeito && h.itemId) ultimoOk = i; });
+        historico.forEach(function (h, i) {
+          var li = document.createElement("li");
+          li.className = (h.ok ? "" : "erro ") + (h.desfeito ? "desfeito" : "");
+          var t = document.createElement("span");
+          t.textContent = h.texto + (h.desfeito ? " (desfeito)" : "");
+          li.appendChild(t);
+          // Em bag o servidor sempre recusa desfazer item de laudo: sem botao. Em andamento: sem botao.
+          if (i === ultimoOk && !vencido && !emBag && !h.desfazendo) {
+            var b = document.createElement("button");
+            b.type = "button"; b.textContent = "Desfazer";
+            b.addEventListener("click", function () { desfazer(h, b); });
+            li.appendChild(b);
+          }
+          lista.appendChild(li);
+        });
+      }
+      function registrar(h) { historico.unshift(h); historico = historico.slice(0, 15); desenharLista(); }
+      function desfazer(h, b) {
+        if (h.desfazendo) return;
+        h.desfazendo = true; desenharLista();
+        chamar("/desfazer", { itemId: h.itemId }).then(function (d) {
+          h.desfazendo = false; h.desfeito = true; resumo(d.lot); desenharLista(); msg.textContent = "Desfeito.";
+        }).catch(function (e) { h.desfazendo = false; msg.textContent = e.message; desenharLista(); });
+      }
+
+      function enviar(codigo) {
+        return chamar("/bipar", { code: codigo }).then(function (d) {
+          var p = d.product || {};
+          var nome = p.sku || codigo;
+          resumo(d.lot);
+          registrar({ ok: true, texto: nome + (p.descricao ? " - " + p.descricao : ""), itemId: d.itemId });
+          resultado(true, "OK: " + nome);
+        }).catch(function (e) {
+          if (!vencido) registrar({ ok: false, texto: codigo + " - " + e.message });
+          resultado(false, e.message);
+        });
+      }
+      function proximo() {
+        if (processando || !fila.length || vencido) return;
+        processando = true;
+        enviar(fila.shift()).then(function () { processando = false; foco(); proximo(); });
+      }
+      function bipar(codigo) {
+        codigo = String(codigo || "").trim();
+        if (!codigo || vencido) return;
+        fila.push(codigo); proximo();
+      }
+
+      campo.addEventListener("keydown", function (ev) {
+        if (ev.key !== "Enter") return;
+        ev.preventDefault();
+        var v = campo.value; campo.value = "";
+        bipar(v);
+      });
+      el("digitar").addEventListener("click", function () {
+        digitando = !digitando;
+        campo.setAttribute("inputmode", digitando ? "text" : "none");
+        el("digitar").textContent = digitando ? "🔫 Voltar ao leitor" : "⌨️ Digitar";
+        campo.blur(); campo.focus();
+      });
+      document.addEventListener("click", function (ev) {
+        if (ev.target.closest("button, a, input, video")) return;
+        foco();
+      });
+      document.addEventListener("visibilitychange", function () { if (!document.hidden) foco(); });
+
+      function fecharCamera() {
+        cameraAberta = false;
+        if (timerCamera) { clearTimeout(timerCamera); timerCamera = null; }
+        if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
+        video.srcObject = null;
+        cameraBox.classList.remove("aberta");
+        foco();
+      }
+      function abrirCamera() {
+        bip(true); // cria o AudioContext no gesto do usuario
+        if (!("BarcodeDetector" in window)) { msg.textContent = "Camera nao suportada neste navegador. Use o Chrome."; return; }
+        if (cameraAberta || vencido) return;
+        cameraAberta = true; campo.blur();
+        var formatos = Promise.resolve(FORMATOS);
+        if (window.BarcodeDetector.getSupportedFormats) {
+          formatos = window.BarcodeDetector.getSupportedFormats().then(function (f) {
+            var ok = FORMATOS.filter(function (x) { return f.indexOf(x) >= 0; });
+            return ok.length ? ok : FORMATOS;
+          }).catch(function () { return FORMATOS; });
+        }
+        Promise.all([formatos, navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } })]).then(function (r) {
+          if (!cameraAberta) { r[1].getTracks().forEach(function (t) { t.stop(); }); return; }
+          stream = r[1];
+          var detector = new window.BarcodeDetector({ formats: r[0] });
+          video.srcObject = stream; video.play();
+          cameraBox.classList.add("aberta");
+          (function ler() {
+            if (!cameraAberta) return;
+            detector.detect(video).then(function (achados) {
+              var agora = Date.now();
+              // Um codigo so conta de novo depois de ficar 2 s fora do quadro (e 3 s apos a ultima vez).
+              // Apos qualquer aceite ha uma trava de 1,5 s, e so um codigo conta por quadro.
+              // Codigos que aparecem junto de um recem-contado (2o codigo da mesma etiqueta)
+              // ficam marcados como ja contados.
+              var lidos = [];
+              (achados || []).forEach(function (achado) { if (achado.rawValue && lidos.indexOf(achado.rawValue) < 0) lidos.push(achado.rawValue); });
+              var vistoAntes = {};
+              lidos.forEach(function (c) { vistoAntes[c] = ultimoVistoEm[c] || 0; ultimoVistoEm[c] = agora; });
+              var temRecente = lidos.some(function (c) { return agora - (aceitoEm[c] || 0) < REPETIR_MS; });
+              if (temRecente) lidos.forEach(function (c) { aceitoEm[c] = agora; });
+              var aceito = "";
+              if (agora >= travaAte) {
+                lidos.forEach(function (c) {
+                  if (!aceito && agora - vistoAntes[c] >= SAIU_QUADRO_MS && agora - (aceitoEm[c] || 0) >= REPETIR_MS) aceito = c;
+                });
+              }
+              if (aceito) { aceitoEm[aceito] = agora; travaAte = agora + TRAVA_MS; bipar(aceito); }
+            }).catch(function () { /* quadro sem codigo */ }).then(function () {
+              if (cameraAberta) timerCamera = setTimeout(ler, 250);
+            });
+          })();
+        }).catch(function () {
+          cameraAberta = false;
+          msg.textContent = "Nao foi possivel abrir a camera.";
+          foco();
+        });
+      }
+      botaoCamera.addEventListener("click", abrirCamera);
+      el("fechar").addEventListener("click", fecharCamera);
+
+      function poll() {
+        if (vencido) return;
+        chamar("").then(function (d) { resumo(d.lot); botaoCamera.disabled = false; })
+          .catch(function () { if (!vencido) { statusEl.className = "status erro"; statusEl.textContent = "Sem conexao. Tentando de novo..."; } })
+          .then(function () { if (!vencido) setTimeout(poll, 5000); });
+      }
+      poll();
+      foco();
+    })();
+  </script>
+</body>
+</html>
