@@ -2860,88 +2860,28 @@ h3 {
   font-weight: 700;
 }
 
-/* Leilao em 60x40: QR ao lado do laudo e da descricao, codigos de barras embaixo. Altura total ~32mm. */
+/* Leilao em 60x40: QR do laudo em cima, Code 128 do SKU e o SKU escrito embaixo. Altura total ~34mm. */
 .triage-label-auction-inner {
-  gap: 0.5mm;
-}
-
-.triage-label-auction-top {
-  align-items: center;
-  display: grid;
-  gap: 1.5mm;
-  grid-template-columns: 14mm 1fr;
-  width: 54mm;
+  gap: 0.8mm;
 }
 
 .triage-label-simple-inner.triage-label-auction-inner .triage-label-qr {
-  height: 14mm;
-  width: 14mm;
+  height: 21mm;
+  width: 21mm;
 }
 
-.triage-label-auction-info {
-  display: grid;
-  gap: 0.6mm;
-  min-width: 0;
+/* A largura do Code 128 vem do proprio SVG (modulo de 0,375 mm); aqui so a altura. */
+.triage-label-simple-inner.triage-label-auction-inner .label-barcode-code128 {
+  height: 8.5mm;
+  max-width: 56mm;
 }
 
-.triage-label-auction-info .triage-label-simple-code {
-  font-size: 9px;
-}
-
-/* Grade embaixo do codigo do laudo: na mesma linha o codigo (LAB-AAAAMMDD-NNNNNN) era cortado. */
-.triage-label-auction-code-row {
-  display: grid;
-  gap: 0.6mm;
-  justify-items: start;
-  min-width: 0;
-}
-
-.triage-label-auction-grade {
-  border: 0.3mm solid #000;
-  box-sizing: border-box;
-  font-size: 8pt;
-  font-weight: 800;
-  line-height: 1;
-  max-width: 100%;
-  overflow: hidden;
-  padding: 0.3mm 0.8mm;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.triage-label-simple-inner.triage-label-auction-inner .label-barcode,
 .triage-label-simple-inner.triage-label-auction-inner .triage-label-empty-barcode {
-  height: 6mm;
+  height: 8.5mm;
 }
 
-.triage-label-auction-ean {
-  align-items: center;
-  display: grid;
-  justify-items: center;
-}
-
-.triage-label-simple-inner.triage-label-auction-inner .triage-label-auction-ean .label-barcode {
-  height: 4.5mm;
-}
-
-.triage-label-auction-ean span,
-.triage-label-auction-desc {
-  font-size: 6pt;
-  line-height: 1.1;
-  max-width: 54mm;
-  overflow: hidden;
-}
-
-.triage-label-auction-ean span {
-  text-align: center;
-}
-
-/* Descricao em ate 3 linhas ao lado do QR. */
-.triage-label-auction-desc {
-  display: -webkit-box;
-  max-height: 8mm;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
+.triage-label-simple-inner.triage-label-auction-inner strong {
+  font-size: 11px;
 }
 
 .triage-label-complete-inner {
@@ -7552,17 +7492,18 @@ h3 {
   }
 
   #triageLabelPrintable .triage-label-simple-inner.triage-label-auction-inner .triage-label-qr {
-    height: 14mm;
-    width: 14mm;
+    height: 21mm;
+    width: 21mm;
   }
 
-  #triageLabelPrintable .triage-label-simple-inner.triage-label-auction-inner .label-barcode,
+  /* Largura do Code 128 fica no style do SVG (modulo fixo); o 54mm da etiqueta comum nao vale aqui. */
+  #triageLabelPrintable .triage-label-simple-inner.triage-label-auction-inner .label-barcode-code128 {
+    height: 8.5mm;
+    max-width: 56mm;
+  }
+
   #triageLabelPrintable .triage-label-simple-inner.triage-label-auction-inner .triage-label-empty-barcode {
-    height: 6mm;
-  }
-
-  #triageLabelPrintable .triage-label-simple-inner.triage-label-auction-inner .triage-label-auction-ean .label-barcode {
-    height: 4.5mm;
+    height: 8.5mm;
   }
 
   .label-print:not(:last-of-type),
