@@ -2356,6 +2356,7 @@ async function downloadDiverseRzBling(lotId, codigoRz) {
 }
 
 function diverseScanStatusMessage(response, codigoRz, parent) {
+  if (response.movedFromRz) return `SKU ${response.product.sku} saiu da ${response.movedFromRz} da planilha e entrou no Pallet ${codigoRz}.`;
   if (response.status === "conferido_rz") return `Bipagem registrada no Pallet ${codigoRz}.`;
   if (response.status === "duplicado_rz") return `Quantidade somada no Pallet ${codigoRz}.`;
   if (response.status === "mesmo_sku_novo_rz") return `SKU ${response.product.sku} reutilizado no Pallet ${codigoRz}.`;
