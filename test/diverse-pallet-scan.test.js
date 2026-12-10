@@ -25,6 +25,7 @@ test("manual registration from conference scanning shows the active lot's sugges
           classList: {
             add: (name) => classes.add(name),
             remove: (name) => classes.delete(name),
+            toggle: (name, force) => (force ?? !classes.has(name)) ? classes.add(name) : classes.delete(name),
             contains: (name) => classes.has(name)
           },
           reset() {},
@@ -40,6 +41,7 @@ test("manual registration from conference scanning shows the active lot's sugges
       clearTimeout: (delay) => timers.delete(delay)
     },
     setTimeout() {},
+    localStorage: { getItem: () => null, setItem() {} },
     normalizeConferenceSettings: () => ({ ncmByCategory: [] }),
     isConferenceFieldEnabled: () => false,
     findManualProductInitialValues: async () => ({}),

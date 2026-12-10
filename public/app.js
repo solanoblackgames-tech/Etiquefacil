@@ -1285,6 +1285,15 @@ function askManualProduct(codigoMl, focusSelector, initialValues = {}, options =
   return openManualProductModal(codigoMl, focusSelector, initialValues, options);
 }
 
+// Cadastro manual de TV: o operador digita o preco da internet e marca para somar 10%.
+const TV_MARKUP_PERCENT = 10;
+const TV_MARKUP_STORAGE_KEY = "etiquefacil.tvMarkup10";
+
+function applyTvMarkup(price, enabled) {
+  if (!enabled || !Number.isFinite(price) || price <= 0) return price;
+  return Math.round(price * (100 + TV_MARKUP_PERCENT)) / 100;
+}
+
 function openManualProductModal(codigoMl, focusSelector = "#diverseScanForm input[name='codigoMl']", initialValues = {}, options = {}) {
   return new Promise((resolve) => {
     const lotId = options.lotId ?? state.selectedDiverseLotId;
@@ -1294,6 +1303,8 @@ function openManualProductModal(codigoMl, focusSelector = "#diverseScanForm inpu
     const code = $("#manualProductCode");
     const description = $("#manualProductDescription");
     const price = $("#manualProductPrice");
+    const tvMarkup = $("#manualProductTvMarkup");
+    const tvMarkupPreview = $("#manualProductTvMarkupPreview");
     const ean = $("#manualProductEan");
     const logisticsFieldsWrap = $("#manualProductLogisticsFields");
     const link = $("#manualProductLink");
@@ -1374,6 +1385,10 @@ function openManualProductModal(codigoMl, focusSelector = "#diverseScanForm inpu
       descriptionSuggestions.onclick = null;
       descriptionSuggestions.onkeydown = null;
       ean.onkeydown = null;
+      price.oninput = null;
+      tvMarkup.onchange = null;
+      tvMarkupPreview.classList.add("hidden");
+      tvMarkupPreview.textContent = "";
       cancel.onclick = null;
       modal.onkeydown = null;
       hideManualDescriptionSuggestions();
@@ -1400,6 +1415,32 @@ function openManualProductModal(codigoMl, focusSelector = "#diverseScanForm inpu
     photo.value = initialValues.foto || "";
     error.style.color = "";
     error.textContent = "";
+
+    // Fica marcado neste computador de um cadastro para o outro; a previa mostra o preco que vai para o Bling/etiqueta.
+    // Os 10% valem so para o preco digitado: preco sugerido (historico/lista) pode ja ter os 10% e entra como esta.
+    let priceTyped = false;
+    const updateTvMarkupPreview = () => {
+      tvMarkupPreview.classList.toggle("hidden", !tvMarkup.checked);
+      if (!tvMarkup.checked) return;
+      const base = parseMoneyInput(price.value);
+      if (!Number.isFinite(base) || base <= 0) {
+        tvMarkupPreview.textContent = "Digite o preco da internet: o sistema soma 10% ao cadastrar.";
+      } else if (priceTyped) {
+        tvMarkupPreview.textContent = `Vai cadastrar ${money(applyTvMarkup(base, true))} (preco digitado + 10%).`;
+      } else {
+        tvMarkupPreview.textContent = `Preco sugerido entra sem os 10%: ${money(base)}. Para somar 10%, digite o preco da internet.`;
+      }
+    };
+    tvMarkup.checked = localStorage.getItem(TV_MARKUP_STORAGE_KEY) === "true";
+    tvMarkup.onchange = () => {
+      localStorage.setItem(TV_MARKUP_STORAGE_KEY, String(tvMarkup.checked));
+      updateTvMarkupPreview();
+    };
+    price.oninput = () => {
+      priceTyped = true;
+      updateTvMarkupPreview();
+    };
+    updateTvMarkupPreview();
     modal.classList.remove("hidden");
 
     description.oninput = () => {
@@ -1437,6 +1478,8 @@ function openManualProductModal(codigoMl, focusSelector = "#diverseScanForm inpu
       const matchedPrice = suggestionPriceValue(matchedSuggestion);
       if (!Number.isFinite(matchedPrice) || matchedPrice <= 0) return false;
       price.value = String(matchedPrice).replace(".", ",");
+      priceTyped = false;
+      updateTvMarkupPreview();
       if (showMessage) {
         error.style.color = "#0f766e";
         error.textContent = `Preco sugerido aplicado: ${money(matchedPrice)}.`;
@@ -1456,6 +1499,8 @@ function openManualProductModal(codigoMl, focusSelector = "#diverseScanForm inpu
       const suggestedPrice = parseMoneyInput(button.dataset.suggestedPrice || manualSuggestionPriceText(suggestion) || manualSuggestionPriceText(lotSuggestion));
       if (Number.isFinite(suggestedPrice) && suggestedPrice > 0) {
         price.value = String(suggestedPrice).replace(".", ",");
+        priceTyped = false;
+        updateTvMarkupPreview();
         error.style.color = "#0f766e";
         error.textContent = `Preco sugerido aplicado: ${money(suggestedPrice)}.`;
       } else {
@@ -1517,13 +1562,14 @@ function openManualProductModal(codigoMl, focusSelector = "#diverseScanForm inpu
       error.style.color = "";
       const descricao = description.value.trim();
       if (!price.value.trim()) await fillSuggestedPriceFromDescription();
-      const valorUnit = parseMoneyInput(price.value);
+      const basePrice = parseMoneyInput(price.value);
+      const valorUnit = applyTvMarkup(basePrice, tvMarkup.checked && priceTyped);
       if (!descricao) {
         error.textContent = "Informe o nome/descricao do produto.";
         description.focus();
         return;
       }
-      if (!Number.isFinite(valorUnit) || valorUnit <= 0) {
+      if (!Number.isFinite(basePrice) || basePrice <= 0) {
         error.textContent = "Informe um preco valido.";
         price.focus();
         return;
