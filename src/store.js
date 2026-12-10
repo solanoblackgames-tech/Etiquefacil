@@ -904,6 +904,7 @@ export async function listOperatorsForUser(ownerUserId, period = {}) {
                 and coalesce(oa.metadata->>'source', '') <> 'diverse_lot'
             )
             + coalesce(op.entry_found_total, 0)
+            + coalesce(om.sheet_pallet_total, 0)
           )::int as registration_scan_total,
           count(oa.id) filter (where oa.action = 'scan_transfer')::int as transfer_scan_total,
           coalesce(
@@ -927,8 +928,10 @@ export async function listOperatorsForUser(ownerUserId, period = {}) {
               ),
               0
             )
+            + coalesce(om.sheet_pallet_total, 0)
           )::int as entry_item_total,
           coalesce(op.entry_day_totals, '{}'::jsonb) as entry_day_totals,
+          coalesce(om.sheet_pallet_day_totals, '{}'::jsonb) as sheet_pallet_day_totals,
           coalesce(op.create_day_totals, '{}'::jsonb) as create_day_totals,
           count(oa.id) filter (where oa.action = 'view_lot')::int as lot_view_total,
           count(oa.id) filter (where oa.action = 'view_pallet')::int as pallet_view_total,
@@ -993,8 +996,41 @@ export async function listOperatorsForUser(ownerUserId, period = {}) {
           ) product_daily
           group by operator_user_id
         ) op on op.operator_user_id = u.id
+        -- Peca de lote com planilha bipada num pallet pela tela sem planilha: nao cria produto do
+        -- operador, entao a contagem por produto acima nao ve. Conta pela bipagem de quem bipou.
+        left join (
+          select
+            operator_user_id,
+            coalesce(sum(day_total), 0)::int as sheet_pallet_total,
+            coalesce(jsonb_object_agg(scan_day, day_total), '{}'::jsonb) as sheet_pallet_day_totals
+          from (
+            select
+              oa.operator_user_id,
+              to_char(oa.created_at at time zone 'America/Sao_Paulo', 'YYYY-MM-DD') as scan_day,
+              count(*)::int as day_total
+            from operator_activities oa
+            join users ou on ou.id = oa.operator_user_id
+            join products p on p.id = oa.metadata->>'productId'
+            where oa.owner_user_id = $1
+              and oa.action = 'scan_ml'
+              and oa.metadata->>'source' = 'diverse_lot'
+              and oa.metadata->>'status' in ('mesmo_sku_novo_rz', 'conferido_rz')
+              and p.origem not in ('lote_sem_planilha', 'entrada_diversos', 'lote_sem_planilha_manual', 'excedente_externo')
+              and ($2::timestamptz is null or oa.created_at >= $2::timestamptz)
+              and ($3::timestamptz is null or oa.created_at <= $3::timestamptz)
+              and not (
+                (lower(coalesce(ou.name, '')) like '%eduarda%' or lower(coalesce(ou.email, '')) like '%eduarda%')
+                and (
+                  oa.created_at::date in (date '2026-06-24', date '2026-06-26')
+                  or (oa.created_at at time zone 'America/Sao_Paulo')::date in (date '2026-06-24', date '2026-06-26')
+                )
+              )
+            group by oa.operator_user_id, to_char(oa.created_at at time zone 'America/Sao_Paulo', 'YYYY-MM-DD')
+          ) sheet_pallet_daily
+          group by operator_user_id
+        ) om on om.operator_user_id = u.id
         where u.parent_user_id = $1
-        group by u.id, od.day_totals, op.entry_found_total, op.entry_created_total, op.entry_product_total, op.entry_day_totals, op.create_day_totals
+        group by u.id, od.day_totals, op.entry_found_total, op.entry_created_total, op.entry_product_total, op.entry_day_totals, op.create_day_totals, om.sheet_pallet_total, om.sheet_pallet_day_totals
         order by u.created_at desc
       `,
       [ownerUserId, range.startAt, range.endAt, OPERATOR_DASHBOARD_ACTIONS]
@@ -6470,6 +6506,14 @@ export async function scanLotRz({ userId, lotId, codigoRz, codigoMl }) {
   };
 
   if (sameRzItem) {
+    const moved = isPalletRzItemType(sameRzItem.tipoItem) && Number(sameRzItem.qtdConferida || 0) >= Number(sameRzItem.qtdEsperada || 0)
+      ? takePendingSheetUnitInDb(db, { lotId: lot.id, productId: sameRzItem.productId, codigoRz })
+      : null;
+    if (moved) {
+      sameRzItem.qtdEsperada += 1;
+      sameRzItem.valorTotal = roundMoney(Number(sameRzItem.valorTotal || 0) + moved.unitValue);
+      scan.movedFromRz = moved.codigoRz;
+    }
     sameRzItem.qtdConferida += 1;
     const scannedProduct = db.products.find((product) => product.id === sameRzItem.productId);
     if (scannedProduct?.origem === "excedente_externo") scannedProduct.qtdTotal += 1;
@@ -6506,6 +6550,13 @@ export async function incrementLotRzItemScan({ userId, lotId, codigoRz, itemId }
   const product = (db.products || []).find((candidate) => candidate.id === item.productId && candidate.lotId === lot.id);
   if (!product) throw notFound("Produto nao encontrado neste lote.");
 
+  const moved = isPalletRzItemType(item.tipoItem) && Number(item.qtdConferida || 0) >= Number(item.qtdEsperada || 0)
+    ? takePendingSheetUnitInDb(db, { lotId: lot.id, productId: product.id, codigoRz })
+    : null;
+  if (moved) {
+    item.qtdEsperada += 1;
+    item.valorTotal = roundMoney(Number(item.valorTotal || 0) + moved.unitValue);
+  }
   item.qtdConferida += 1;
   const scan = {
     id: randomUUID(),
@@ -6738,17 +6789,30 @@ export async function addDiverseLotItem({ userId, createdByUserId = userId, oper
     const item = db.rzItems.find((candidate) => candidate.productId === existing.id && candidate.codigoRz === normalizedRz);
     if (item) {
       if (Number(item.qtdConferida || 0) >= Number(item.qtdEsperada || 0)) {
-        throw new Error("Quantidade prevista ja conferida para este SKU.");
+        const moved = isPalletRzItemType(item.tipoItem)
+          ? takePendingSheetUnitInDb(db, { lotId: lot.id, productId: existing.id, codigoRz: normalizedRz })
+          : null;
+        if (!moved) throw new Error("Quantidade prevista ja conferida para este SKU.");
+        item.qtdEsperada += 1;
+        item.qtdConferida += 1;
+        item.valorTotal = roundMoney(Number(item.valorTotal || 0) + moved.unitValue);
+        await writeDb(db);
+        return { status: "conferido_rz", product: existing, quantityApplied: 1, stockEntryRequired: true, movedFromRz: moved.codigoRz, lot: summarizeLot(db, lot, true) };
       }
       item.qtdConferida += 1;
       await writeDb(db);
       return { status: "conferido_rz", product: existing, quantityApplied: 1, stockEntryRequired: true, lot: summarizeLot(db, lot, true) };
-    } else {
-      db.rzItems.push(buildDiverseRzItem(lot, existing, normalizedRz, { quantidade: expectedQuantity, qtdConferida: 1 }));
     }
+    const moved = takePendingSheetUnitInDb(db, { lotId: lot.id, productId: existing.id, codigoRz: normalizedRz });
+    if (moved) {
+      db.rzItems.push({ ...buildDiverseRzItem(lot, existing, normalizedRz, { quantidade: 1, qtdConferida: 1 }), valorTotal: moved.unitValue });
+      await writeDb(db);
+      return { status: "mesmo_sku_novo_rz", product: existing, quantityApplied: 1, movedFromRz: moved.codigoRz, lot: summarizeLot(db, lot, true) };
+    }
+    db.rzItems.push(buildDiverseRzItem(lot, existing, normalizedRz, { quantidade: expectedQuantity, qtdConferida: 1 }));
     existing.qtdTotal += expectedQuantity;
     await writeDb(db);
-    return { status: item ? "duplicado_rz" : "mesmo_sku_novo_rz", product: existing, quantityApplied: 1, lot: summarizeLot(db, lot, true) };
+    return { status: "mesmo_sku_novo_rz", product: existing, quantityApplied: 1, lot: summarizeLot(db, lot, true) };
   }
 
   const history = findApprovedProductHistory(db, userId, lot.id, normalizedMl)[0];
@@ -9239,6 +9303,17 @@ async function scanLotRzPg({ userId, lotId, codigoRz, codigoMl }) {
     const sameRzItem = choosePgRzItemForScan(sameRzResult.rows);
     if (sameRzItem) {
       const nextQtdConferida = Number(sameRzItem.qtd_conferida) + 1;
+      const moved = isPalletRzItemType(sameRzItem.tipo_item) && nextQtdConferida > Number(sameRzItem.qtd_esperada)
+        ? await takePendingSheetUnitPg(client, { lotId: lot.id, productId: sameRzItem.product_id, codigoRz })
+        : null;
+      if (moved) {
+        await client.query(
+          "update rz_items set qtd_esperada = qtd_esperada + 1, valor_total = valor_total + $2 where id = $1",
+          [sameRzItem.id, moved.unitValue]
+        );
+        sameRzItem.qtd_esperada = Number(sameRzItem.qtd_esperada) + 1;
+        scan.movedFromRz = moved.codigoRz;
+      }
       const nextTipoItem =
         nextQtdConferida > Number(sameRzItem.qtd_esperada) && sameRzItem.tipo_item === "esperado" ? "excedente_outro_rz" : sameRzItem.tipo_item;
       await client.query("update rz_items set qtd_conferida = $1, tipo_item = $2 where id = $3", [nextQtdConferida, nextTipoItem, sameRzItem.id]);
@@ -9332,6 +9407,16 @@ async function incrementLotRzItemScanPg({ userId, lotId, codigoRz, itemId }) {
     if (!row) throw notFound("Item nao encontrado nesta RZ.");
 
     const nextQtdConferida = Number(row.qtd_conferida) + 1;
+    const moved = isPalletRzItemType(row.tipo_item) && nextQtdConferida > Number(row.qtd_esperada)
+      ? await takePendingSheetUnitPg(client, { lotId: lot.id, productId: row.product_id, codigoRz })
+      : null;
+    if (moved) {
+      await client.query(
+        "update rz_items set qtd_esperada = qtd_esperada + 1, valor_total = valor_total + $2 where id = $1",
+        [row.id, moved.unitValue]
+      );
+      row.qtd_esperada = Number(row.qtd_esperada) + 1;
+    }
     const nextTipoItem =
       nextQtdConferida > Number(row.qtd_esperada) && row.tipo_item === "esperado" ? "excedente_outro_rz" : row.tipo_item;
     await client.query("update rz_items set qtd_conferida = $1, tipo_item = $2 where id = $3", [nextQtdConferida, nextTipoItem, row.id]);
@@ -9850,21 +9935,37 @@ async function addDiverseLotItemPg({ userId, createdByUserId = userId, operatorU
       const existingItem = itemResult.rows[0];
       if (existingItem) {
         if (Number(existingItem.qtd_conferida || 0) >= Number(existingItem.qtd_esperada || 0)) {
-          throw new Error("Quantidade prevista ja conferida para este SKU.");
+          const moved = isPalletRzItemType(existingItem.tipo_item)
+            ? await takePendingSheetUnitPg(client, { lotId: lot.id, productId: existing.id, codigoRz })
+            : null;
+          if (!moved) throw new Error("Quantidade prevista ja conferida para este SKU.");
+          await client.query(
+            "update rz_items set qtd_esperada = qtd_esperada + 1, qtd_conferida = qtd_conferida + 1, valor_total = valor_total + $2 where id = $1",
+            [existingItem.id, moved.unitValue]
+          );
+          result = { status: "conferido_rz", product: existing, quantityApplied: 1, stockEntryRequired: true, movedFromRz: moved.codigoRz };
+        } else {
+          await client.query(
+            `
+              update rz_items
+              set qtd_conferida = qtd_conferida + 1
+              where id = $1
+            `,
+            [existingItem.id]
+          );
+          result = { status: "conferido_rz", product: existing, quantityApplied: 1, stockEntryRequired: true };
         }
-        await client.query(
-          `
-            update rz_items
-            set qtd_conferida = qtd_conferida + 1
-            where id = $1
-          `,
-          [existingItem.id]
-        );
-        result = { status: "conferido_rz", product: existing, quantityApplied: 1, stockEntryRequired: true };
       } else {
-        await insertLotRows(client, { rzItems: [buildDiverseRzItem(lot, existing, codigoRz, { quantidade: expectedQuantity, qtdConferida: 1 })] });
-        await client.query("update products set qtd_total = qtd_total + $2 where id = $1", [existing.id, expectedQuantity]);
-        result = { status: "mesmo_sku_novo_rz", product: { ...existing, qtdTotal: existing.qtdTotal + expectedQuantity }, quantityApplied: 1 };
+        const moved = await takePendingSheetUnitPg(client, { lotId: lot.id, productId: existing.id, codigoRz });
+        if (moved) {
+          const movedItem = { ...buildDiverseRzItem(lot, existing, codigoRz, { quantidade: 1, qtdConferida: 1 }), valorTotal: moved.unitValue };
+          await insertLotRows(client, { rzItems: [movedItem] });
+          result = { status: "mesmo_sku_novo_rz", product: existing, quantityApplied: 1, movedFromRz: moved.codigoRz };
+        } else {
+          await insertLotRows(client, { rzItems: [buildDiverseRzItem(lot, existing, codigoRz, { quantidade: expectedQuantity, qtdConferida: 1 })] });
+          await client.query("update products set qtd_total = qtd_total + $2 where id = $1", [existing.id, expectedQuantity]);
+          result = { status: "mesmo_sku_novo_rz", product: { ...existing, qtdTotal: existing.qtdTotal + expectedQuantity }, quantityApplied: 1 };
+        }
       }
     } else {
       const approvedHistory = (await findPgProductHistory(client, userId, lot.id, codigoMl, 1))[0];
@@ -10792,6 +10893,61 @@ function buildDiverseRzItem(lot, product, codigoRz, options = {}) {
     tipoItem: "lote_sem_planilha",
     createdAt: new Date().toISOString()
   };
+}
+
+// Peca de lote com planilha bipada num pallet: a unidade sai da RZ da planilha e vai para o pallet,
+// em vez de virar uma unidade nova no lote. So pega unidade ainda nao conferida, entao a peca
+// continua com uma unica entrada no Bling. Sem unidade pendente, segue como unidade nova.
+function pendingSheetUnitValue(valorTotal, qtdEsperada) {
+  const expected = Number(qtdEsperada || 0);
+  return expected > 0 ? roundMoney(Number(valorTotal || 0) / expected) : 0;
+}
+
+function takePendingSheetUnitInDb(db, { lotId, productId, codigoRz }) {
+  const item = (db.rzItems || [])
+    .filter((candidate) =>
+      candidate.lotId === lotId &&
+      candidate.productId === productId &&
+      candidate.codigoRz !== codigoRz &&
+      candidate.tipoItem === "esperado" &&
+      Number(candidate.qtdConferida || 0) < Number(candidate.qtdEsperada || 0)
+    )
+    .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")) || String(a.id).localeCompare(String(b.id)))[0];
+  if (!item) return null;
+  const unitValue = pendingSheetUnitValue(item.valorTotal, item.qtdEsperada);
+  item.qtdEsperada = Number(item.qtdEsperada) - 1;
+  item.valorTotal = roundMoney(Math.max(0, Number(item.valorTotal || 0) - unitValue));
+  return { codigoRz: item.codigoRz, unitValue };
+}
+
+async function takePendingSheetUnitPg(client, { lotId, productId, codigoRz }) {
+  const result = await client.query(
+    `
+      select id, codigo_rz, qtd_esperada, valor_total
+      from rz_items
+      where lot_id = $1
+        and product_id = $2
+        and codigo_rz <> $3
+        and tipo_item = 'esperado'
+        and qtd_conferida < qtd_esperada
+      order by created_at asc, id asc
+      limit 1
+      for update
+    `,
+    [lotId, productId, codigoRz]
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  const unitValue = pendingSheetUnitValue(row.valor_total, row.qtd_esperada);
+  await client.query(
+    "update rz_items set qtd_esperada = qtd_esperada - 1, valor_total = greatest(0, valor_total - $2) where id = $1",
+    [row.id, unitValue]
+  );
+  return { codigoRz: row.codigo_rz, unitValue };
+}
+
+function isPalletRzItemType(tipoItem) {
+  return tipoItem === "lote_sem_planilha";
 }
 
 function normalizeExpectedQuantity(value) {
@@ -14647,7 +14803,7 @@ function operatorStatsFromRow(row) {
     transferScans: Number(row.transfer_scan_total || 0),
     creates: Number(row.create_total || 0),
     entryItems: Number(row.entry_item_total || 0),
-    entryDailyTotals: normalizeDailyTotals(row.entry_day_totals),
+    entryDailyTotals: mergeDailyTotals(normalizeDailyTotals(row.entry_day_totals), normalizeDailyTotals(row.sheet_pallet_day_totals)),
     createDailyTotals: normalizeDailyTotals(row.create_day_totals),
     lotViews: Number(row.lot_view_total || 0),
     palletViews: Number(row.pallet_view_total || 0),
@@ -14695,6 +14851,12 @@ function summarizeOperatorActivities(activities, operatorUserId, range = {}, ope
       const day = operatorActivityLocalDay(activity.createdAt);
       if (day) stats.entryDailyTotals[day] = (stats.entryDailyTotals[day] || 0) + 1;
     }
+    if (isSheetProductPalletScan(activity, db)) {
+      stats.registrationScans += 1;
+      stats.entryItems += 1;
+      const day = operatorActivityLocalDay(activity.createdAt);
+      if (day) stats.entryDailyTotals[day] = (stats.entryDailyTotals[day] || 0) + 1;
+    }
     if (activity.action === "scan_transfer") stats.transferScans += 1;
     if (activity.action === "create_manual_product" || activity.action === "create_external_excess") {
       if (activity.metadata?.source !== "diverse_lot") fallbackCreates += 1;
@@ -14720,6 +14882,26 @@ function summarizeOperatorActivities(activities, operatorUserId, range = {}, ope
   }
   stats.entryItems += productStats.total || fallbackCreates;
   return stats;
+}
+
+const ENTRY_PRODUCT_ORIGINS = new Set(["lote_sem_planilha", "entrada_diversos", "lote_sem_planilha_manual", "excedente_externo"]);
+
+// Peca de lote com planilha bipada num pallet pela tela sem planilha: o produto e da planilha,
+// entao a contagem por produto nao credita ninguem. Conta pela bipagem de quem bipou.
+function isSheetProductPalletScan(activity, db = {}) {
+  if (activity.action !== "scan_ml" || activity.metadata?.source !== "diverse_lot") return false;
+  if (!["mesmo_sku_novo_rz", "conferido_rz"].includes(activity.metadata?.status)) return false;
+  const productId = activity.metadata?.productId;
+  const product = productId ? (db.products || []).find((candidate) => candidate.id === productId) : null;
+  return Boolean(product) && !ENTRY_PRODUCT_ORIGINS.has(product.origem);
+}
+
+function mergeDailyTotals(...totals) {
+  const merged = {};
+  for (const daily of totals) {
+    for (const [day, total] of Object.entries(daily || {})) merged[day] = (merged[day] || 0) + Number(total || 0);
+  }
+  return merged;
 }
 
 function summarizeOperatorEntryProducts(db = {}, operatorUserId, range = {}) {
