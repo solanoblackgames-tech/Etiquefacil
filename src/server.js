@@ -13,6 +13,7 @@ import PDFDocument from "pdfkit";
 import XLSX from "xlsx";
 import { pareamentoCelular } from "./celular-pareamento.js";
 import { codigoDoScan, pareamentoAgrupamento, registrarRotasCelularAgrupamento } from "./celular-agrupamento.js";
+import { leitorCelular, registrarRotasCelularLeitor } from "./celular-leitor.js";
 import { createPublicLaudoHandlers, hostOfUrl, isPublicHost, isValidPublicBaseUrl, resolvePublicBaseUrl } from "./public-laudo.js";
 import { buildAuctionReportPdf, buildAuctionReportRows, buildAuctionReportXlsx } from "./auction-report.js";
 import { prepareTriagePhotoExport } from "./triage-photo-export.js";
@@ -1049,6 +1050,9 @@ registrarRotasCelularAgrupamento(app, {
   publicTokenFromScan,
   sendError
 });
+
+// Celular como leitor de codigo de barras do PC. Tambem antes das rotas /api/celular/:token.
+registrarRotasCelularLeitor(app, { leitor: leitorCelular, requireAuth, workspaceUserId, publicBaseUrl, sendError });
 
 // Celular tira foto do laudo: PC pareia por QR (login), celular so usa o token.
 app.post("/api/celular/pareamento", requireAuth, requireTriageAccess, (req, res) => {

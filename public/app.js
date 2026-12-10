@@ -372,6 +372,8 @@ function bindEvents() {
     await logout();
   });
 
+  $("#celularLeitorButton")?.addEventListener("click", handleCelularLeitorButtonClick);
+
   $("#adminLogoutButton").addEventListener("click", async () => {
     await logout();
   });
@@ -2870,6 +2872,9 @@ async function showApp(user) {
   state.blingIntegration = null;
   state.blingIntegrationLoaded = false;
   applyUserPermissions(user);
+  // O app.js e carregado com top-level await (bootstrap): adia ate o modulo terminar, senao as
+  // constantes do leitor (declaradas no fim do arquivo) ainda nao existem.
+  setTimeout(initCelularLeitor, 0);
   await loadTriageDiagnosisLabels();
   const route = parseRoute(window.location.pathname);
   if (route.view === "transferAccept") {
@@ -6246,6 +6251,7 @@ async function showScanOnly({ lotId, codigoRz }) {
 }
 
 async function logout() {
+  clearCelularLeitor();
   await api("/api/logout", { method: "POST" });
   location.reload();
 }
@@ -7474,6 +7480,11 @@ async function handleAdminCatalogProductsClick(event) {
 async function showTransferReceiveOnly({ transferLotId, publicAccess = true }) {
   state.transferReceiveOnly = true;
   state.transferReceivePublic = Boolean(publicAccess);
+  // Conferencia da loja abre sem o app completo: o celular leitor so vale com alguem logado neste PC.
+  api("/api/me").then((me) => {
+    if (me?.user) setTimeout(initCelularLeitor, 0);
+    else $("#celularLeitorButton")?.classList.add("hidden");
+  }).catch(() => $("#celularLeitorButton")?.classList.add("hidden"));
   state.selectedTransferLotId = transferLotId;
   document.body.classList.add("scan-only");
   $("#auth").classList.add("hidden");
@@ -11402,11 +11413,17 @@ function setScanFeedback(text, tone = "error", { sound = false } = {}) {
     message.style.color = SCAN_FEEDBACK_COLORS[tone] ?? "";
     message.textContent = text;
   }
+  // Guarda o ultimo retorno da tela para o celular leitor devolver ao aparelho.
+  state.lastScanFeedback = { tone, text: String(text || ""), at: Date.now() };
   if (sound) playScanFeedback(tone);
   return message;
 }
 
 function playScanFeedback(tone) {
+  const previous = state.lastScanFeedback;
+  if (!(previous && previous.tone === tone && Date.now() - previous.at < 100)) {
+    state.lastScanFeedback = { tone, text: String($("#scanMessage")?.textContent || "").trim(), at: Date.now() };
+  }
   if (tone === "success") playTransferSuccessSound();
   else if (tone === "warning") playTransferReadSound();
   else playTransferErrorSound();
@@ -15008,6 +15025,378 @@ function receiveCelularFoto(entry) {
   }
   updateTriagePhotoPreview(form, value);
   if (message) message.textContent = "Foto do celular adicionada. Clique em Salvar para gravar.";
+}
+
+// Celular como leitor do PC: o celular le o codigo e o PC o digita no campo de bipagem aberto,
+// como se fosse o Enter do leitor. Um pareamento por aba, guardado em sessionStorage para sobreviver a recarga.
+const CELULAR_LEITOR_POLL_MS = 1000;
+const CELULAR_LEITOR_ESPERA_MS = 4000;
+const CELULAR_LEITOR_STORAGE = "etiquefacil.celularLeitor";
+// Campo de bipagem -> como enviar. pallet: Enter no input; agrupamento/wms/bag: submit do form; triagem: abre o laudo.
+const CELULAR_LEITOR_CAMPOS = [
+  { selector: "#scanInput", kind: "pallet" },
+  { selector: "#diverseScanForm input[name='codigoMl']", kind: "diverso" },
+  { selector: "#transferScanInput", kind: "agrupamento" },
+  { selector: "#transferReceiveInput", kind: "wms" },
+  { selector: "#transferWmsLocationInput", kind: "wms" },
+  { selector: "#bagReceiveScanInput", kind: "bag" },
+  { selector: "#nextTriageLabelInput", kind: "triagem" }
+];
+
+function celularLeitorPersistir() {
+  const p = state.celularLeitor;
+  try {
+    if (!p) sessionStorage.removeItem(CELULAR_LEITOR_STORAGE);
+    else sessionStorage.setItem(CELULAR_LEITOR_STORAGE, JSON.stringify({ token: p.token, url: p.url, expiraEm: p.expiraEm, conectado: p.conectado, resultados: p.resultados }));
+  } catch { /* sessionStorage indisponivel: segue sem persistir */ }
+}
+
+function celularLeitorLabel() {
+  return state.celularLeitor?.conectado ? "📱 Celular conectado" : "📱 Celular leitor";
+}
+
+function refreshCelularLeitorButton() {
+  const button = $("#celularLeitorButton");
+  if (button) button.textContent = celularLeitorLabel();
+}
+
+function closeCelularLeitorModal() {
+  clearTimeout(state.celularLeitor?.renovarTimer);
+  if (state.celularLeitor) state.celularLeitor.renovarTimer = null;
+  document.querySelector(".celular-modal[data-celular-leitor-modal]")?.remove();
+}
+
+function clearCelularLeitor() {
+  closeCelularLeitorModal();
+  state.celularLeitor?.pollTimer?.parar?.();
+  state.celularLeitor = null;
+  celularLeitorPersistir();
+  refreshCelularLeitorButton();
+}
+
+// Com a aba em segundo plano o navegador atrasa setInterval para 1x por minuto e o celular veria "PC sem sinal".
+// Timers dentro de um Worker nao sofrem esse atraso; o Worker so avisa a pagina a cada tique.
+function celularLeitorTicker(fn, ms) {
+  try {
+    const url = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${Number(ms)});`], { type: "text/javascript" }));
+    const worker = new Worker(url);
+    URL.revokeObjectURL(url);
+    worker.onmessage = () => fn();
+    return { parar: () => worker.terminate() };
+  } catch {
+    const id = setInterval(fn, ms);
+    return { parar: () => clearInterval(id) };
+  }
+}
+
+function startCelularLeitor({ token, url, expiraEm, conectado = false, resultados = [] }, anterior = {}) {
+  anterior.pollTimer?.parar?.();
+  state.celularLeitor = {
+    token, url, expiraEm, conectado, resultados,
+    fila: [], vistos: new Set(), busy: false, processando: false,
+    renovarTimer: anterior.renovarTimer || null,
+    pollTimer: celularLeitorTicker(pollCelularLeitor, CELULAR_LEITOR_POLL_MS)
+  };
+  celularLeitorPersistir();
+  refreshCelularLeitorButton();
+  return state.celularLeitor;
+}
+
+function initCelularLeitor() {
+  if (state.celularLeitor) return;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(CELULAR_LEITOR_STORAGE) || "null");
+    if (saved?.token && Number(saved.expiraEm) > Date.now()) startCelularLeitor(saved);
+    else if (saved) sessionStorage.removeItem(CELULAR_LEITOR_STORAGE);
+  } catch { /* guardado ilegivel: ignora */ }
+  refreshCelularLeitorButton();
+}
+
+async function gerarCelularLeitor() {
+  const result = await api("/api/celular/leitor/pareamento", { method: "POST" });
+  return startCelularLeitor({ token: result.token, url: result.url, expiraEm: result.expiraEm }, state.celularLeitor || {});
+}
+
+function renderCelularLeitorModal() {
+  const img = document.querySelector(".celular-modal[data-celular-leitor-modal] img");
+  if (img && state.celularLeitor) img.src = `/api/qr.svg?value=${encodeURIComponent(state.celularLeitor.url)}`;
+}
+
+async function handleCelularLeitorButtonClick() {
+  const atual = state.celularLeitor;
+  if (atual?.conectado) {
+    if (confirm("Desconectar o celular leitor?")) clearCelularLeitor();
+    return;
+  }
+  try {
+    if (!atual || atual.expiraEm <= Date.now() + 30_000) await gerarCelularLeitor();
+  } catch (error) {
+    alert(error.message);
+    return;
+  }
+  closeCelularLeitorModal();
+  const modal = document.createElement("div");
+  modal.className = "celular-modal";
+  modal.dataset.celularLeitorModal = "1";
+  modal.innerHTML = `<div class="celular-modal-box" role="dialog" aria-modal="true">
+    <h3>📱 Celular leitor</h3>
+    <img alt="QR code para conectar o celular leitor" width="260" height="260" />
+    <p>Aponte a camera do celular. Tudo que o celular ler entra no campo de bipagem aberto neste computador.</p>
+    <button type="button" class="ghost" data-celular-leitor-fechar>Fechar</button>
+  </div>`;
+  modal.addEventListener("click", (event) => {
+    if (event.target === modal || event.target.closest("[data-celular-leitor-fechar]")) closeCelularLeitorModal();
+  });
+  document.body.appendChild(modal);
+  renderCelularLeitorModal();
+  // Regera o QR a cada 9 min enquanto o modal estiver aberto e o celular ainda nao conectou.
+  state.celularLeitor.renovarTimer = setTimeout(async function renovar() {
+    if (!document.querySelector(".celular-modal[data-celular-leitor-modal]") || state.celularLeitor?.conectado) return;
+    try {
+      await gerarCelularLeitor();
+      renderCelularLeitorModal();
+      state.celularLeitor.renovarTimer = setTimeout(renovar, CELULAR_RENOVAR_MS);
+    } catch {
+      closeCelularLeitorModal();
+    }
+  }, CELULAR_RENOVAR_MS);
+}
+
+function celularLeitorVisivel(el) {
+  return Boolean(el) && !el.disabled && el.type !== "hidden" && el.offsetParent !== null;
+}
+
+// Campo de bipagem aberto agora: o focado se estiver na lista, senao o primeiro visivel.
+function celularLeitorCampo() {
+  const lista = CELULAR_LEITOR_CAMPOS
+    .map((campo) => ({ ...campo, el: $(campo.selector) }))
+    .filter((campo) => celularLeitorVisivel(campo.el));
+  const ativo = document.activeElement;
+  // Fora das telas conhecidas, faz o que o leitor faria: digita no campo de texto focado e da Enter.
+  if (!lista.length) return celularLeitorCampoTexto(ativo) ? { selector: "", kind: "generico", el: ativo } : null;
+  const campo = lista.find((item) => item.el === ativo) || lista[0];
+  if (campo.kind !== "wms") return campo;
+  // Entrada WMS: primeiro o codigo do produto, depois a posicao. Com o codigo ja digitado (ou so a posicao), vai para a posicao.
+  const codigo = lista.find((item) => item.selector === "#transferReceiveInput");
+  const posicao = lista.find((item) => item.selector === "#transferWmsLocationInput");
+  if (!codigo || !posicao) return codigo || posicao;
+  if (ativo === posicao.el || codigo.el.value) return posicao;
+  return codigo;
+}
+
+function celularLeitorCampoTexto(el) {
+  return el instanceof HTMLInputElement && ["text", "search", "number", "tel", ""].includes(el.type) && celularLeitorVisivel(el) && !el.readOnly;
+}
+
+function celularLeitorTela() {
+  const campo = celularLeitorCampo();
+  let tela = "";
+  if (!campo) {
+    if (state.pendingTransferConfirmation && $("#transferReceiveForm")) tela = "Entrada WMS · confirmar no PC";
+  } else if (campo.kind === "pallet") {
+    tela = state.selectedRz ? `Conferencia · Pallet ${state.selectedRz}` : "Conferencia";
+  } else if (campo.kind === "diverso") {
+    tela = state.selectedDiverseRz ? `Conferencia · Pallet ${state.selectedDiverseRz}` : "Conferencia";
+  } else if (campo.kind === "generico") {
+    tela = "Campo focado no PC";
+  } else if (campo.kind === "agrupamento") {
+    tela = `Agrupamento ${$("#transferDetail h2")?.textContent.trim() || ""}`;
+  } else if (campo.kind === "wms") {
+    tela = "Entrada WMS";
+  } else if (campo.kind === "bag") {
+    tela = `Recebimento ${$("#transferDetail h2")?.textContent.trim() || ""}`;
+  } else if (campo.kind === "triagem") {
+    tela = "Triagem";
+  }
+  return tela.trim().slice(0, 80);
+}
+
+function celularLeitorEsperar(pronto, max = CELULAR_LEITOR_ESPERA_MS) {
+  const fim = Date.now() + max;
+  return new Promise((resolve) => {
+    (function checar() {
+      if (pronto()) return resolve(true);
+      if (Date.now() >= fim) return resolve(false);
+      setTimeout(checar, 60);
+    })();
+  });
+}
+
+function celularLeitorTomDoFeedback(tone) {
+  return tone === "success" ? "ok" : tone === "warning" ? "aviso" : tone === "error" ? "erro" : "info";
+}
+
+// Mensagens das telas de agrupamento/recebimento: o tom vem da cor (verde = ok, ambar = aviso, sem cor = erro).
+function celularLeitorLerMensagem(selector) {
+  const el = $(selector);
+  const texto = String(el?.textContent || "").trim();
+  if (!texto) return { tom: "info", texto: "" };
+  const cor = String(el.style.color || "").replace(/\s/g, "").toLowerCase();
+  const tom = cor === "" ? "erro" : cor.includes("15,118,110") || cor === "#0f766e" ? "ok" : cor.includes("163,92,0") || cor === "#a35c00" ? "aviso" : "info";
+  return { tom, texto };
+}
+
+function celularLeitorPreencher(input, code) {
+  input.value = code;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+// Envia o codigo do mesmo jeito que o Enter do leitor naquele campo e devolve { tom, texto }.
+async function submitCelularLeitorCodigo(rawCode) {
+  const code = String(rawCode || "").trim();
+  const campo = celularLeitorCampo();
+  if (!campo) {
+    if (state.pendingTransferConfirmation && $("#transferReceiveForm")) return { tom: "aviso", texto: "Confirme a entrada pendente no PC antes de ler outro codigo." };
+    return { tom: "erro", texto: "Nenhum campo de bipagem aberto no PC." };
+  }
+  if (!code) return { tom: "erro", texto: "Codigo vazio." };
+  const form = campo.el.form;
+
+  if (campo.kind === "pallet") {
+    // scanCurrent ja enfileira (state.scanQueue) se houver outra bipagem em andamento.
+    const inicio = Date.now();
+    celularLeitorPreencher(campo.el, code);
+    campo.el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    const terminou = await celularLeitorEsperar(() => !state.pendingScan);
+    const feedback = state.lastScanFeedback && state.lastScanFeedback.at >= inicio ? state.lastScanFeedback : null;
+    if (!terminou) {
+      if (feedback?.tone === "error") return { tom: "aviso", texto: "Codigo desconhecido: complete o cadastro no PC." };
+      return { tom: "info", texto: feedback?.text || "Processando no PC." };
+    }
+    return { tom: feedback ? celularLeitorTomDoFeedback(feedback.tone) : "info", texto: feedback?.text || "Enviado ao PC." };
+  }
+
+  if (campo.kind === "diverso") {
+    // addDiverseItem usa o primeiro botao do form como trava de "ocupado".
+    const trava = form.querySelector("button");
+    if (!(await celularLeitorEsperar(() => !trava.disabled))) return { tom: "aviso", texto: "PC aguardando: termine o cadastro aberto no PC e leia de novo." };
+    const inicio = Date.now();
+    celularLeitorPreencher(campo.el, code);
+    form.requestSubmit();
+    // Sem resposta em 4 s: a tela abriu o cadastro manual (produto nao encontrado) e espera o operador.
+    if (!(await celularLeitorEsperar(() => !trava.disabled))) return { tom: "aviso", texto: "Produto nao encontrado: complete o cadastro no PC." };
+    const feedback = state.lastScanFeedback && state.lastScanFeedback.at >= inicio ? state.lastScanFeedback : null;
+    const lido = celularLeitorLerMensagem("#diverseScanMessage");
+    return lido.texto ? lido : { tom: feedback ? celularLeitorTomDoFeedback(feedback.tone) : "info", texto: feedback?.text || "Enviado ao PC." };
+  }
+
+  if (campo.kind === "generico") {
+    celularLeitorPreencher(campo.el, code);
+    if (form) form.requestSubmit();
+    else campo.el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    return { tom: "info", texto: "Enviado ao campo focado no PC." };
+  }
+
+  if (campo.kind === "agrupamento") {
+    if (!(await celularLeitorEsperar(() => !state.transferScanBusy))) return { tom: "aviso", texto: "PC ocupado com a bipagem anterior." };
+    const message = $("#transferScanMessage");
+    if (message) message.textContent = "";
+    celularLeitorPreencher(campo.el, code);
+    form.requestSubmit();
+    await celularLeitorEsperar(() => !state.transferScanBusy);
+    return celularLeitorLerMensagem("#transferScanMessage");
+  }
+
+  if (campo.kind === "wms") {
+    if (!(await celularLeitorEsperar(() => !state.pendingTransferReceive))) return { tom: "aviso", texto: "PC ocupado com a entrada anterior." };
+    celularLeitorPreencher(campo.el, code);
+    const eCodigo = campo.selector === "#transferReceiveInput";
+    if (!form.checkValidity()) {
+      // Falta o outro campo (codigo ou posicao): o form nao envia; o proximo codigo cai no campo que falta.
+      return { tom: "info", texto: eCodigo ? "Codigo lido. Leia agora a posicao WMS." : "Posicao lida. Leia agora o codigo do produto." };
+    }
+    const message = $("#transferReceiveMessage");
+    if (message) message.textContent = "";
+    form.requestSubmit();
+    await celularLeitorEsperar(() => !state.pendingTransferReceive);
+    const lido = celularLeitorLerMensagem("#transferReceiveMessage");
+    // Sem a confirmacao do operador a entrada ainda nao foi gravada.
+    if (state.pendingTransferConfirmation) return { tom: "aviso", texto: lido.texto || "Confirme a entrada no PC." };
+    return lido;
+  }
+
+  if (campo.kind === "bag") {
+    const button = form.querySelector("button");
+    const message = $("#transferReceiveMessage");
+    if (message) message.textContent = "";
+    celularLeitorPreencher(campo.el, code);
+    form.requestSubmit();
+    await celularLeitorEsperar(() => !button.disabled);
+    return celularLeitorLerMensagem("#transferReceiveMessage");
+  }
+
+  // Triagem: o submit abre /laudo/<codigo> e recarrega a pagina; o resultado e guardado antes (vai no primeiro poll apos recarregar).
+  const laudo = triageCodeFromScan(code);
+  celularLeitorPreencher(campo.el, code);
+  if (laudo) {
+    state.celularLeitor?.resultados.push({ id: state.celularLeitor.atual, tom: "ok", texto: `Abrindo laudo ${laudo}.` });
+    state.celularLeitor.atual = null;
+    celularLeitorPersistir();
+    form.requestSubmit();
+    return null;
+  }
+  form.requestSubmit();
+  return celularLeitorLerMensagem("#transferReceiveMessage");
+}
+
+async function processarFilaCelularLeitor(p) {
+  if (p.processando) return;
+  p.processando = true;
+  try {
+    while (p.fila.length && state.celularLeitor === p) {
+      const item = p.fila.shift();
+      p.atual = item.id;
+      let resultado;
+      try {
+        resultado = await submitCelularLeitorCodigo(item.code);
+      } catch (error) {
+        resultado = { tom: "erro", texto: error.message };
+      }
+      p.atual = null;
+      if (!resultado) continue; // ja registrado (triagem)
+      p.resultados.push({ id: item.id, tom: resultado.tom, texto: String(resultado.texto || "").slice(0, 300) });
+      celularLeitorPersistir();
+    }
+  } finally {
+    p.processando = false;
+  }
+}
+
+async function pollCelularLeitor() {
+  const p = state.celularLeitor;
+  if (!p || p.busy) return;
+  p.busy = true;
+  const enviados = p.resultados.splice(0);
+  try {
+    const result = await api(`/api/celular/leitor/pareamento/${encodeURIComponent(p.token)}/pc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tela: celularLeitorTela(), resultados: enviados })
+    });
+    if (state.celularLeitor !== p) return;
+    if (result.expiraEm) p.expiraEm = result.expiraEm;
+    celularLeitorPersistir();
+    if (result.celularConectado && !p.conectado) {
+      p.conectado = true;
+      closeCelularLeitorModal();
+      refreshCelularLeitorButton();
+      celularLeitorPersistir();
+    }
+    for (const entry of result.codigos || []) {
+      if (p.vistos.has(entry.id)) continue;
+      p.vistos.add(entry.id);
+      p.fila.push({ id: entry.id, code: String(entry.code || "") });
+    }
+    processarFilaCelularLeitor(p);
+  } catch (error) {
+    if (error.status === 404 || error.status === 403) {
+      if (state.celularLeitor === p) clearCelularLeitor();
+    } else if (state.celularLeitor === p) {
+      p.resultados.unshift(...enviados);
+    }
+  } finally {
+    p.busy = false;
+  }
 }
 
 async function handleTriageDetailSubmit(event) {
