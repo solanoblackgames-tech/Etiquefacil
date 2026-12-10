@@ -902,6 +902,7 @@ export async function listOperatorsForUser(ownerUserId, period = {}) {
             count(oa.id) filter (
               where oa.action = 'scan_ml'
                 and coalesce(oa.metadata->>'source', '') <> 'diverse_lot'
+                and coalesce(oa.metadata->>'status', '') not in ('desconhecido', 'historico', 'outro_rz')
             )
             + coalesce(op.entry_found_total, 0)
             + coalesce(om.sheet_pallet_total, 0)
@@ -919,6 +920,7 @@ export async function listOperatorsForUser(ownerUserId, period = {}) {
             count(oa.id) filter (
               where oa.action = 'scan_ml'
                 and coalesce(oa.metadata->>'source', '') <> 'diverse_lot'
+                and coalesce(oa.metadata->>'status', '') not in ('desconhecido', 'historico', 'outro_rz')
             )
             + coalesce(
               nullif(op.entry_product_total, 0),
@@ -1628,10 +1630,34 @@ export async function getOperationalDashboardStats(userId, period = {}) {
           and action = any($2::text[])
           and ($3::timestamptz is null or created_at >= $3::timestamptz)
           and ($4::timestamptz is null or created_at <= $4::timestamptz)
+          ${DASHBOARD_TEAM_ACTIVITY_SQL}
         group by 1, 2, 3`,
       [userId, DASHBOARD_TEAM_ACTIONS, activityRange.startAt, activityRange.endAt]
     );
+    // Quem bipou cada produto (para creditar o bipado de produto sem operador a quem bipou).
+    const scanCountsResult = await query(
+      `select operator_user_id,
+              coalesce(metadata->>'lotId', '') as lot_id,
+              coalesce(metadata->>'productId', '') as product_id,
+              coalesce(metadata->>'codigoMl', '') as codigo,
+              count(*)::int as total
+         from operator_activities
+        where owner_user_id = $1
+          and action = 'scan_ml'
+          and coalesce(metadata->>'status', '') not in ('desconhecido', 'historico', 'outro_rz')
+          and ($2::timestamptz is null or created_at >= $2::timestamptz)
+          and ($3::timestamptz is null or created_at <= $3::timestamptz)
+        group by 1, 2, 3, 4`,
+      [userId, activityRange.startAt, activityRange.endAt]
+    );
     const db = {
+      operatorScanCounts: scanCountsResult.rows.map((row) => ({
+        operatorUserId: row.operator_user_id,
+        lotId: row.lot_id,
+        productId: row.product_id,
+        codigo: row.codigo,
+        total: Number(row.total || 0)
+      })),
       ...lotsDb,
       users: usersResult.rows.map(userFromRow),
       transferLots: transferLotsResult.rows.map(transferLotFromRow),
@@ -1924,6 +1950,7 @@ export async function getTvOperatorRanking(userId, now = new Date()) {
                 count(*)::int as total
            from operator_activities
           where owner_user_id = $1 and action = any($2::text[]) and created_at >= $3::timestamptz
+          ${DASHBOARD_TEAM_ACTIVITY_SQL}
           group by 1, 2, 3`,
         [userId, DASHBOARD_TEAM_ACTIONS, monthStart]
       ),
@@ -1934,7 +1961,7 @@ export async function getTvOperatorRanking(userId, now = new Date()) {
   } else {
     const db = await readDb();
     rows = (db.operatorActivities || [])
-      .filter((activity) => activity.ownerUserId === userId && DASHBOARD_TEAM_ACTIONS.includes(activity.action))
+      .filter((activity) => activity.ownerUserId === userId && DASHBOARD_TEAM_ACTIONS.includes(activity.action) && isCountedTeamActivity(activity))
       .map((activity) => ({ operatorUserId: activity.operatorUserId, action: activity.action, day: dashboardLocalDay(activity.createdAt), total: 1 }));
     users = (db.users || []).filter((user) => user.parentUserId === userId);
   }
@@ -12984,6 +13011,7 @@ function buildOperationalDashboardStats(db, userId, period = {}) {
   }
 
   const conferenceProducts = allProducts.filter((product) => products.includes(product) || checkedProductIds.has(product.id));
+  const scanCredits = operationalScanCreditsByProduct(db, userId, range, allProducts);
   let lotQty = 0;
   let lotCheckedQty = 0;
   let lotValue = 0;
@@ -13016,9 +13044,23 @@ function buildOperationalDashboardStats(db, userId, period = {}) {
       row.todayLotValue = roundMoney(row.todayLotValue + value);
       row.todayLotCost = roundMoney(row.todayLotCost + cost);
     }
-    row.lotCheckedQty += Math.min(qty, checked);
-    row.lotCheckedValue = roundMoney(row.lotCheckedValue + checkedValue);
-    row.lotCheckedCost = roundMoney(row.lotCheckedCost + checkedCost);
+    // Produto sem operador (planilha importada) caia todo na conta principal: o bipado vai para quem bipou,
+    // pelos scan_ml do periodo, limitado ao conferido do produto. O resto continua com o dono do produto.
+    let ownerCheckedUnits = Math.min(qty, checked);
+    if ((product.operatorUserId || product.createdByUserId || userId) === userId && ownerCheckedUnits > 0) {
+      for (const [scannerId, units] of scanCredits.get(product.id) || []) {
+        if (!ownerCheckedUnits) break;
+        const take = Math.min(units, ownerCheckedUnits);
+        ownerCheckedUnits -= take;
+        const scannerRow = operatorFor(scannerId);
+        scannerRow.lotCheckedQty += take;
+        scannerRow.lotCheckedValue = roundMoney(scannerRow.lotCheckedValue + take * Number(product.valorUnit || 0));
+        scannerRow.lotCheckedCost = roundMoney(scannerRow.lotCheckedCost + take * Number(product.precoCusto || 0));
+      }
+    }
+    row.lotCheckedQty += ownerCheckedUnits;
+    row.lotCheckedValue = roundMoney(row.lotCheckedValue + ownerCheckedUnits * Number(product.valorUnit || 0));
+    row.lotCheckedCost = roundMoney(row.lotCheckedCost + ownerCheckedUnits * Number(product.precoCusto || 0));
   }
 
   const statusCounts = {};
@@ -13478,11 +13520,67 @@ const DASHBOARD_TIME_ZONE = "America/Sao_Paulo";
 const DASHBOARD_CHART_MAX_DAYS = 31;
 const DASHBOARD_NON_SALEABLE_DESTINATIONS = new Set(["RMA", "AGUARDANDO TRIAGEM"]);
 const DASHBOARD_TEAM_STAGES = [
-  { key: "conference", label: "Conferência", actions: ["scan_ml", "create_manual_product"] },
+  { key: "conference", label: "Conferência", actions: ["scan_ml", "create_manual_product", "create_external_excess"] },
   { key: "transfer", label: "Transferência", actions: ["scan_transfer", "confirm_transfer_total"] },
   { key: "triage", label: "Triagem", actions: ["triage_diagnosis"] }
 ];
 const DASHBOARD_TEAM_ACTIONS = DASHBOARD_TEAM_STAGES.flatMap((stage) => stage.actions);
+
+// Uma peca = um evento contado, para quem fez:
+// - cadastro manual sem planilha ja vem com o scan_ml (status cadastro_manual): o create nao conta de novo;
+// - bipagem da conferencia que falhou (codigo desconhecido, so no historico, outra RZ) nao e peca;
+//   a peca entra no cadastro que vem depois. Eventos antigos sem status seguem contando como antes;
+// - excedente pelo historico so conta quando gravado com status (eventos novos): nos antigos a peca ja
+//   estava contada na bipagem que falhou.
+const FAILED_SCAN_STATUSES = ["desconhecido", "historico", "outro_rz"];
+const DASHBOARD_TEAM_ACTIVITY_SQL = `
+  and not (action = 'create_manual_product' and coalesce(metadata->>'source', '') = 'diverse_lot')
+  and not (action = 'scan_ml' and coalesce(metadata->>'status', '') in ('desconhecido', 'historico', 'outro_rz'))
+  and not (action = 'create_external_excess' and metadata->>'status' is null)
+`;
+
+// Quem bipou cada produto no periodo: Map(productId -> [[operatorId, unidades], ...]), do maior para o menor.
+// A bipagem da conferencia so grava o codigo; o lote vem junto, entao o codigo e procurado dentro do lote.
+function operationalScanCreditsByProduct(db, userId, range, products = []) {
+  const byId = new Map(products.map((product) => [product.id, product]));
+  const byLotCode = new Map();
+  for (const product of products) {
+    for (const code of [product.codigoMl, product.sku]) {
+      const key = `${product.lotId}\u0000${normalizeCode(code)}`;
+      if (normalizeCode(code) && !byLotCode.has(key)) byLotCode.set(key, product);
+    }
+  }
+  const rows = db.operatorScanCounts || (db.operatorActivities || [])
+    .filter((activity) => activity.ownerUserId === userId && activity.action === "scan_ml" && isCountedTeamActivity(activity) && isOperatorActivityInRange(activity, range))
+    .map((activity) => ({
+      operatorUserId: activity.operatorUserId,
+      lotId: activity.metadata?.lotId || "",
+      productId: activity.metadata?.productId || "",
+      codigo: activity.metadata?.codigoMl || "",
+      total: 1
+    }));
+  const credits = new Map();
+  for (const row of rows) {
+    if (!row.operatorUserId || row.operatorUserId === userId) continue;
+    const product = byId.get(row.productId) || byLotCode.get(`${row.lotId}\u0000${normalizeCode(row.codigo)}`);
+    if (!product) continue;
+    const perOperator = credits.get(product.id) || new Map();
+    perOperator.set(row.operatorUserId, Number(perOperator.get(row.operatorUserId) || 0) + Number(row.total || 0));
+    credits.set(product.id, perOperator);
+  }
+  return new Map([...credits].map(([productId, perOperator]) => [
+    productId,
+    [...perOperator].sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0])))
+  ]));
+}
+
+function isCountedTeamActivity(activity = {}) {
+  const metadata = activity.metadata || {};
+  if (activity.action === "create_manual_product" && metadata.source === "diverse_lot") return false;
+  if (activity.action === "scan_ml" && FAILED_SCAN_STATUSES.includes(metadata.status)) return false;
+  if (activity.action === "create_external_excess" && !metadata.status) return false;
+  return true;
+}
 
 function dashboardLocalDay(value) {
   if (!value) return "";
@@ -13700,7 +13798,7 @@ function buildDashboardOverview(input) {
 
   // Equipe: cada operador medido na etapa em que trabalhou
   const activityDaily = db.operatorActivityDaily || (db.operatorActivities || [])
-    .filter((activity) => activity.ownerUserId === userId && DASHBOARD_TEAM_ACTIONS.includes(activity.action) && isOperatorActivityInRange(activity, range))
+    .filter((activity) => activity.ownerUserId === userId && DASHBOARD_TEAM_ACTIONS.includes(activity.action) && isCountedTeamActivity(activity) && isOperatorActivityInRange(activity, range))
     .map((activity) => ({ operatorUserId: activity.operatorUserId, action: activity.action, day: dashboardLocalDay(activity.createdAt), total: 1 }));
   const teamRows = new Map();
   for (const row of activityDaily) {
@@ -14845,7 +14943,7 @@ function summarizeOperatorActivities(activities, operatorUserId, range = {}, ope
     if (activity.action === "login") stats.logins += 1;
     if (activity.action === "search_ml") stats.searches += 1;
     if (activity.action === "scan_ml" || activity.action === "scan_transfer") stats.scans += 1;
-    if (activity.action === "scan_ml" && activity.metadata?.source !== "diverse_lot") {
+    if (activity.action === "scan_ml" && activity.metadata?.source !== "diverse_lot" && !FAILED_SCAN_STATUSES.includes(activity.metadata?.status)) {
       stats.registrationScans += 1;
       stats.entryItems += 1;
       const day = operatorActivityLocalDay(activity.createdAt);
