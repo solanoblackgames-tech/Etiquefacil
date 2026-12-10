@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -16,8 +16,8 @@ const USERS = [
   { id: "owner-1", role: "owner", name: "Loja", email: "loja@example.com", createdAt: "2026-12-01T00:00:00.000Z" },
   { id: "operator-1", parentUserId: "owner-1", role: "operator", operatorCode: 1001, name: "Ana", email: "ana@example.com", createdAt: "2026-12-01T00:00:00.000Z" }
 ];
-const LOT = { id: "lot-1", userId: "owner-1", nomeArquivo: "1769 LOTE", fornecedor: "", prefixoSku: "1769L", percentualArremate: 0, custoMedioUnitario: 10, proximoSequencialSku: 10, createdAt: "2026-12-10T09:00:00.000Z" };
-const sheetProduct = (id, codigoMl, qtdTotal) => ({ id, lotId: LOT.id, codigoMl, sku: `1769L${id}`, descricao: `Produto ${id}`, valorUnit: 100, precoCusto: 10, qtdTotal, origem: "planilha", createdAt: "2026-12-10T09:00:00.000Z" });
+const LOT = { id: "lot-1", userId: "owner-1", nomeArquivo: "LOTE-TESTE", fornecedor: "", prefixoSku: "TST", percentualArremate: 0, custoMedioUnitario: 10, proximoSequencialSku: 10, createdAt: "2026-12-10T09:00:00.000Z" };
+const sheetProduct = (id, codigoMl, qtdTotal) => ({ id, lotId: LOT.id, codigoMl, sku: `TST${id}`, descricao: `Produto ${id}`, valorUnit: 100, precoCusto: 10, qtdTotal, origem: "planilha", createdAt: "2026-12-10T09:00:00.000Z" });
 const sheetItem = (id, productId, codigoRz, qtdEsperada, qtdConferida = 0) => ({ id, lotId: LOT.id, productId, codigoRz, enderecoWms: "", qtdEsperada, qtdConferida, condicaoGrade: "", valorTotal: 100 * qtdEsperada, tipoItem: "esperado", createdAt: "2026-12-10T09:00:00.000Z" });
 
 const SCENARIO = {
@@ -25,7 +25,7 @@ const SCENARIO = {
     sheetProduct("p1", "ML-UM", 1),
     sheetProduct("p2", "ML-DOIS", 2),
     sheetProduct("p3", "ML-CONFERIDO", 1),
-    { id: "p4", lotId: LOT.id, createdByUserId: "operator-1", operatorUserId: "operator-1", codigoMl: "ML-PALETE", sku: "1769L0004", descricao: "Sem planilha", valorUnit: 50, precoCusto: 5, qtdTotal: 1, origem: "lote_sem_planilha_manual", createdAt: "2026-12-10T10:00:00.000Z" }
+    { id: "p4", lotId: LOT.id, createdByUserId: "operator-1", operatorUserId: "operator-1", codigoMl: "ML-PALETE", sku: "TST0004", descricao: "Sem planilha", valorUnit: 50, precoCusto: 5, qtdTotal: 1, origem: "lote_sem_planilha_manual", createdAt: "2026-12-10T10:00:00.000Z" }
   ],
   rzItems: [
     sheetItem("i1", "p1", "RZ-1", 1),
@@ -137,16 +137,16 @@ test("JSON: Perfil > Operadores conta a bipagem de item da planilha no pallet", 
   }
 });
 
-// Postgres de verdade (opt-in), mesmo banco descartavel dos testes de bag:
-//   BAGS_PG_URL=postgresql://gv@127.0.0.1:5436/etq_bags_test node --test test/palete-baixa-planilha.test.js
-const PG_URL = process.env.BAGS_PG_URL || "";
+// Postgres de verdade (opt-in), banco descartavel proprio (o teste recria o schema public):
+//   PALETE_PG_URL=postgresql://gv@127.0.0.1:5436/etq_palete_test node --test test/palete-baixa-planilha.test.js
+const PG_URL = process.env.PALETE_PG_URL || "";
 const ENV_KEYS = ["DATABASE_URL", "PGSSL"];
 
 describe("Postgres: item da planilha bipado no pallet", { skip: !PG_URL }, () => {
   test("baixa a unidade da planilha e o painel conta quem bipou", async () => {
     const parsed = new URL(PG_URL);
     assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname));
-    assert.equal(parsed.pathname, "/etq_bags_test");
+    assert.equal(parsed.pathname, "/etq_palete_test");
     const originalEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
     process.env.DATABASE_URL = PG_URL;
     process.env.PGSSL = "false";
