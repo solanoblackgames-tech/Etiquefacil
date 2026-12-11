@@ -37,6 +37,15 @@ test("outro pallet: mostra o pallet da planilha e o botao bipa la sem sair do pa
   assert.equal(calls[0][3].stayOnRz, "RZ-ATUAL");
 });
 
+test("outro pallet: pallet ja completo nao oferece o botao (evita excedente em dobro)", () => {
+  const { context, message, calls } = setup();
+  context.showOtherPalletScanFeedback("lot-1", "RZ-ATUAL", "ML-TV", [{ codigoRz: "RZ-CHEIO", pendente: 0 }]);
+  assert.equal(message.tone, "error");
+  assert.equal(message.textContent, "Este ML é do pallet RZ-CHEIO, que já está completo. Chame o encarregado.");
+  assert.equal(message.innerHTML, "");
+  assert.equal(calls.length, 0);
+});
+
 test("outro pallet: sem sugestao mantem a mensagem antiga", () => {
   const { context, message } = setup();
   context.showOtherPalletScanFeedback("lot-1", "RZ-ATUAL", "ML-TV", []);

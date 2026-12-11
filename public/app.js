@@ -11384,8 +11384,12 @@ function showOtherPalletScanFeedback(lotId, codigoRz, codigoMl, suggestedRzs = [
     setScanFeedback("Este ML existe no lote, mas pertence a outro Pallet.", "error", { sound: true });
     return;
   }
-  const missing = Number(target.pendente || 0) > 0 ? `faltam ${target.pendente}` : "já completo, entra como excedente";
-  const text = `Este ML é do pallet ${target.codigoRz} (${missing}).`;
+  // Pallet ja completo: sem botao, para nao contar a mesma peca duas vezes como excedente.
+  if (Number(target.pendente || 0) <= 0) {
+    setScanFeedback(`Este ML é do pallet ${target.codigoRz}, que já está completo. Chame o encarregado.`, "error", { sound: true });
+    return;
+  }
+  const text = `Este ML é do pallet ${target.codigoRz} (faltam ${target.pendente}).`;
   const message = setScanFeedback(text, "warning", { sound: true });
   if (!message) return;
   message.innerHTML = `
