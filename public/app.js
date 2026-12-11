@@ -2094,7 +2094,10 @@ async function addDiverseQuantity(lotId, codigoRz, codigoMl, button) {
       body: JSON.stringify({ codigoMl, autoStockEntry: true })
     });
     if (response.scan?.status && !["ok", "excedente"].includes(response.scan.status)) {
-      throw new Error(response.scan.status === "outro_rz" ? "Este Codigo ML pertence a outro pallet." : "Produto nao encontrado neste pallet.");
+      const otherRz = response.scan.suggestedRzs?.[0]?.codigoRz;
+      throw new Error(response.scan.status === "outro_rz"
+        ? (otherRz ? `Este Codigo ML é do pallet ${otherRz}.` : "Este Codigo ML pertence a outro pallet.")
+        : "Produto nao encontrado neste pallet.");
     }
     const refreshed = await api(`/api/lots/${encodeURIComponent(lotId)}`);
     const lot = refreshed.lot || response.lot;
@@ -11374,7 +11377,27 @@ async function addScannedItemQuantity(lotId, codigoRz, itemId, codigoMl, button)
   }
 }
 
-async function scanCurrent(lotId, codigoRz, codigoMlFromButton = "", { triggerButton = null } = {}) {
+// Peca do lote bipada no pallet errado: mostra o pallet da planilha e o botao para bipar la.
+function showOtherPalletScanFeedback(lotId, codigoRz, codigoMl, suggestedRzs = []) {
+  const target = (suggestedRzs || [])[0];
+  if (!target) {
+    setScanFeedback("Este ML existe no lote, mas pertence a outro Pallet.", "error", { sound: true });
+    return;
+  }
+  const missing = Number(target.pendente || 0) > 0 ? `faltam ${target.pendente}` : "já completo, entra como excedente";
+  const text = `Este ML é do pallet ${target.codigoRz} (${missing}).`;
+  const message = setScanFeedback(text, "warning", { sound: true });
+  if (!message) return;
+  message.innerHTML = `
+    ${escapeHtml(text)}
+    <button type="button" id="scanOtherRzButton">Bipar no ${escapeHtml(target.codigoRz)}</button>
+  `;
+  $("#scanOtherRzButton")?.addEventListener("click", (event) =>
+    scanCurrent(lotId, target.codigoRz, codigoMl, { triggerButton: event.currentTarget, stayOnRz: codigoRz })
+  );
+}
+
+async function scanCurrent(lotId, codigoRz, codigoMlFromButton = "", { triggerButton = null, stayOnRz = "" } = {}) {
   const input = $("#scanInput");
   if (!input && !codigoMlFromButton) return;
   const codigoMl = normalizeCodigoMl(codigoMlFromButton || input?.value);
@@ -11382,7 +11405,7 @@ async function scanCurrent(lotId, codigoRz, codigoMlFromButton = "", { triggerBu
   if (!codigoMl) return;
   // O leitor pode bipar de novo antes da resposta: enfileira em vez de descartar.
   if (state.pendingScan) {
-    state.scanQueue.push({ lotId, codigoRz, codigoMl });
+    state.scanQueue.push({ lotId, codigoRz, codigoMl, stayOnRz });
     return;
   }
 
@@ -11413,23 +11436,26 @@ async function scanCurrent(lotId, codigoRz, codigoMlFromButton = "", { triggerBu
       playScanFeedback("warning");
       $("#confirmExternal").addEventListener("click", () => createExternalExcess(lotId, codigoRz, codigoMl));
     } else if (response.scan.status === "outro_rz") {
-      setScanFeedback("Este ML existe no lote, mas pertence a outro Pallet.", "error", { sound: true });
+      showOtherPalletScanFeedback(lotId, codigoRz, codigoMl, response.scan.suggestedRzs);
     } else {
       const scannedProduct = findScannedProduct(response.lot, codigoRz, codigoMl);
-      if (!updateRenderedScanPage(response.lot, codigoRz, { lastCodigoMl: codigoMl })) {
+      // "Bipar la": a peca conta no pallet da planilha, mas a tela fica no pallet do operador.
+      if (!stayOnRz && !updateRenderedScanPage(response.lot, codigoRz, { lastCodigoMl: codigoMl })) {
         renderScanPage(response.lot, codigoRz, { lastCodigoMl: codigoMl });
       }
       const isExcess = response.scan.status === "excedente";
-      setScanFeedback(isExcess ? "Quantidade excedente registrada." : "Bipagem registrada.", isExcess ? "warning" : "success", { sound: true });
+      const registered = stayOnRz ? `Bipagem registrada no pallet ${codigoRz}.` : "Bipagem registrada.";
+      setScanFeedback(isExcess ? "Quantidade excedente registrada." : registered, isExcess ? "warning" : "success", { sound: true });
+      const render = !stayOnRz;
       if (scannedProduct && state.labelOptions.autoPrint) {
         await printProductLabel(scannedProduct, {
           lotId,
           autoPrint: true,
           meta: labelMeta(response.scan.createdAt),
-          afterPrint: () => handleScanStockEntrySync(lotId, codigoRz, codigoMl, response, { printed: true })
+          afterPrint: () => handleScanStockEntrySync(lotId, codigoRz, codigoMl, response, { printed: true, render })
         });
       } else if (scannedProduct) {
-        await handleScanStockEntrySync(lotId, codigoRz, codigoMl, response);
+        await handleScanStockEntrySync(lotId, codigoRz, codigoMl, response, { render });
       }
     }
   } catch (error) {
@@ -11446,9 +11472,9 @@ async function scanCurrent(lotId, codigoRz, codigoMlFromButton = "", { triggerBu
 
 function processNextQueuedScan() {
   // Descarta bipagens enfileiradas de outro Pallet/lote (o operador saiu da tela).
-  state.scanQueue = state.scanQueue.filter((scan) => scan.lotId === state.selectedLotId && scan.codigoRz === state.selectedRz);
+  state.scanQueue = state.scanQueue.filter((scan) => scan.lotId === state.selectedLotId && (scan.stayOnRz || scan.codigoRz) === state.selectedRz);
   const next = state.scanQueue.shift();
-  if (next) scanCurrent(next.lotId, next.codigoRz, next.codigoMl);
+  if (next) scanCurrent(next.lotId, next.codigoRz, next.codigoMl, { stayOnRz: next.stayOnRz || "" });
 }
 
 const SCAN_FEEDBACK_COLORS = { success: "#0f766e", warning: "#a35c00", error: "" };
@@ -11481,9 +11507,9 @@ function playScanFeedback(tone) {
   page.classList.add(`scan-flash-${tone}`);
 }
 
-async function handleScanStockEntrySync(lotId, codigoRz, codigoMl, scanResponse, { printed = false } = {}) {
-  if (!scanResponse?.bling) return syncPrintedLabelStockEntry(lotId, codigoRz, codigoMl, { printed });
-  if (scanResponse.bling?.lot) renderScanPage(scanResponse.bling.lot, codigoRz, { lastCodigoMl: codigoMl });
+async function handleScanStockEntrySync(lotId, codigoRz, codigoMl, scanResponse, { printed = false, render = true } = {}) {
+  if (!scanResponse?.bling) return syncPrintedLabelStockEntry(lotId, codigoRz, codigoMl, { printed, render });
+  if (render && scanResponse.bling?.lot) renderScanPage(scanResponse.bling.lot, codigoRz, { lastCodigoMl: codigoMl });
   const failed = scanResponse.bling.ok === false && !scanResponse.bling.queued;
   setScanFeedback(scanResponse.bling.queued
     ? "Bipagem registrada e Bling sincronizando em segundo plano."
@@ -11569,7 +11595,7 @@ async function decrementCurrent(lotId, codigoRz, codigoMlFromButton) {
   }
 }
 
-async function syncPrintedLabelStockEntry(lotId, codigoRz, codigoMl, { printed = false } = {}) {
+async function syncPrintedLabelStockEntry(lotId, codigoRz, codigoMl, { printed = false, render = true } = {}) {
   const message = $("#scanMessage");
   if (message) {
     message.style.color = "#0f766e";
@@ -11584,7 +11610,7 @@ async function syncPrintedLabelStockEntry(lotId, codigoRz, codigoMl, { printed =
       body: JSON.stringify({ codigoMl })
     });
     let targetMessage = message;
-    if (response.lot) {
+    if (render && response.lot) {
       renderScanPage(response.lot, codigoRz, { lastCodigoMl: codigoMl });
       targetMessage = $("#scanMessage") || message;
     }
