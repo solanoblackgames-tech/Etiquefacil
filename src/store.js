@@ -6552,6 +6552,10 @@ export async function scanLotRz({ userId, lotId, codigoRz, codigoMl }) {
     const sameLotProduct = findLotProductByScannedCode(db.products, lot.id, normalizedMl);
     if (sameLotProduct) {
       scan.status = "outro_rz";
+      const productItems = db.rzItems
+        .filter((item) => item.lotId === lot.id && item.productId === sameLotProduct.id)
+        .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
+      scan.suggestedRzs = suggestRzsForOtherPalletScan(productItems, codigoRz);
     } else {
       const history = findExternalExcessHistory(db, userId, lot.id, normalizedMl, 5);
       scan.status = history.length ? "historico" : "desconhecido";
@@ -9365,6 +9369,12 @@ async function scanLotRzPg({ userId, lotId, codigoRz, codigoMl }) {
       ensureUnambiguousPgScanRows(sameLotProduct.rows);
       if (sameLotProduct.rows.length) {
         scan.status = "outro_rz";
+        const productItems = await client.query(
+          `select codigo_rz as "codigoRz", qtd_esperada as "qtdEsperada", qtd_conferida as "qtdConferida"
+           from rz_items where lot_id = $1 and product_id = $2 order by created_at asc, id asc`,
+          [lot.id, sameLotProduct.rows[0].id]
+        );
+        scan.suggestedRzs = suggestRzsForOtherPalletScan(productItems.rows, codigoRz);
       } else {
         const history = await findPgExternalExcessHistory(client, userId, lot.id, codigoMl, 5);
         scan.status = history.length ? "historico" : "desconhecido";
@@ -14599,6 +14609,22 @@ function findRzItemsByScannedCode(rzItems, products, code) {
   const matches = rzItems.filter((item) => productMatchesScannedCode(productsById.get(item.productId), code));
   ensureUnambiguousItemMatches(matches);
   return matches;
+}
+
+// Bipagem recusada por ser de outro pallet: diz em quais pallets a peca esta na planilha,
+// primeiro os que ainda tem peca faltando (depois a ordem da planilha), para bipar la.
+function suggestRzsForOtherPalletScan(productItems, currentRz) {
+  const byRz = new Map();
+  for (const item of productItems) {
+    if (!item.codigoRz || item.codigoRz === currentRz) continue;
+    const entry = byRz.get(item.codigoRz) || { codigoRz: item.codigoRz, pendente: 0, order: byRz.size };
+    entry.pendente += Math.max(0, Number(item.qtdEsperada || 0) - Number(item.qtdConferida || 0));
+    byRz.set(item.codigoRz, entry);
+  }
+  return [...byRz.values()]
+    .sort((a, b) => Number(b.pendente > 0) - Number(a.pendente > 0) || a.order - b.order)
+    .slice(0, 5)
+    .map(({ codigoRz, pendente }) => ({ codigoRz, pendente }));
 }
 
 function findLotProductByScannedCode(products, lotId, code) {
