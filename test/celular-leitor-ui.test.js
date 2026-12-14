@@ -85,3 +85,13 @@ test("celular leitor: conferencia de lote sem planilha e campo focado", () => {
   assert.ok(source.includes(`{ selector: "#diverseScanForm input[name='codigoMl']", kind: "diverso" }`));
   assert.match(functionSource("submitCelularLeitorCodigo"), /campo\.kind === "generico"/);
 });
+
+test("celular leitor desligado: botao escondido e pareamento guardado e descartado", () => {
+  assert.match(source, /const CELULAR_LEITOR_ATIVO = false;/);
+  assert.match(html, /id="celularLeitorButton" class="ghost hidden"/);
+  const init = functionSource("initCelularLeitor");
+  const gate = init.indexOf("if (!CELULAR_LEITOR_ATIVO)");
+  assert.ok(gate >= 0 && gate < init.indexOf("startCelularLeitor"), "desligado retorna antes de religar o pareamento");
+  assert.match(init, /sessionStorage\.removeItem\(CELULAR_LEITOR_STORAGE\)/);
+  assert.match(init, /classList\.add\("hidden"\)/);
+});
