@@ -225,6 +225,30 @@ describe("bags no Postgres", { skip: !PG_URL && "defina BAGS_PG_URL para rodar c
     });
   });
 
+  test("manual grouping name: KEV-DDMMYY-NN per account and day, unique under concurrent creates, triage name untouched", async () => {
+    await withPgBagStore(async (store) => {
+      const today = store.transferLotBrtDate(new Date());
+      const create = (createdByUserId = "operator-1") => store.createTransferLot({ userId: "owner-1", createdByUserId, depositoOrigem: "Geral", depositoDestino: "Loja X" });
+      const first = await create();
+      const second = await create("owner-1");
+      assert.equal(first.name, `ANA-${today}-01`);
+      assert.equal(second.name, `LOJ-${today}-02`);
+      // nome antigo e de outro dia nao entram na sequencia
+      await sql("update transfer_lots set name = 'Ana 010126-999' where id = $1", [first.id]);
+      await sql("insert into transfer_lots (id, user_id, name, deposito_origem, deposito_destino, status, created_at) values ('old-day', 'owner-1', 'ANA-010126-50', 'Geral', 'Loja X', 'open', now())");
+      const third = await create();
+      assert.equal(third.name, `ANA-${today}-03`);
+      // 8 criacoes ao mesmo tempo: o lock por conta impede numero repetido
+      const parallel = await Promise.all(Array.from({ length: 8 }, () => create()));
+      const names = parallel.map((lot) => lot.name);
+      assert.equal(new Set(names).size, 8, `nomes repetidos: ${names.join(", ")}`);
+      assert.deepEqual(names.map((name) => Number(name.split("-")[2])).sort((a, b) => a - b), [4, 5, 6, 7, 8, 9, 10, 11]);
+      // triagem segue no formato antigo
+      const { transfer } = await diagnosedLaudo(store);
+      assert.match((await lotById(store, transfer.id)).name, /^Ana \d{6}-\d{3}$/);
+    });
+  });
+
   test("scan laudo: the triage transfer becomes bagged; a second scan is refused; no-transfer laudo is added", async () => {
     await withPgBagStore(async (store) => {
       const { item, transfer } = await diagnosedLaudo(store);
