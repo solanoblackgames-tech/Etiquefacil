@@ -9626,6 +9626,7 @@ function renderTransferDetail(lot, { lastCode = "" } = {}) {
         <input id="transferScanInput" name="code" placeholder="${auction ? "Bipe a etiqueta de triagem ou SKU" : "CD: bipe Codigo ML ou SKU para montar a estrutura"}" autocomplete="off" ${synced || cdLocked ? "disabled" : ""} required />
         <button type="submit" ${synced || cdLocked ? "disabled" : ""}>Adicionar</button>
         ${synced || cdLocked ? "" : `<button type="button" class="ghost" data-agrupamento-celular="${escapeHtml(lot.id)}">📱 Bipar pelo celular</button>`}
+        ${synced || cdLocked ? "" : celularLeitorAgrupamentoButtonMarkup()}
       </form>
       <p id="transferScanMessage" class="message"></p>
       <div class="summary-grid">
@@ -9944,6 +9945,10 @@ async function handleTransferDetailSubmit(event) {
 }
 
 async function handleTransferDetailClick(event) {
+  if (event.target.closest("[data-celular-leitor-agrupamento]")) {
+    handleCelularLeitorButtonClick();
+    return;
+  }
   const agrupamentoCelular = event.target.closest("[data-agrupamento-celular]");
   if (agrupamentoCelular) {
     await openAgrupamentoCelular(agrupamentoCelular);
@@ -15295,9 +15300,20 @@ function receiveCelularFoto(entry) {
 const CELULAR_LEITOR_POLL_MS = 1000;
 const CELULAR_LEITOR_ESPERA_MS = 4000;
 const CELULAR_LEITOR_STORAGE = "etiquefacil.celularLeitor";
-// Desligado em 14/12/2026: o botao no topo confundia o operador com o celular da foto do laudo.
-// Os produtos devem entrar pela planilha; para religar, troque para true.
+// Desligado no topo em 14/12/2026: o botao confundia o operador com o celular da foto do laudo, e os
+// produtos devem entrar pela planilha. Fica so no agrupamento, com o botao dentro da tela, onde e usado.
+// CELULAR_LEITOR_ATIVO = true religa o botao do topo e todas as telas.
 const CELULAR_LEITOR_ATIVO = false;
+const CELULAR_LEITOR_SO_AGRUPAMENTO = true;
+
+function celularLeitorLigado() {
+  return CELULAR_LEITOR_ATIVO || CELULAR_LEITOR_SO_AGRUPAMENTO;
+}
+
+function celularLeitorAgrupamentoButtonMarkup() {
+  if (CELULAR_LEITOR_ATIVO || !CELULAR_LEITOR_SO_AGRUPAMENTO) return "";
+  return `<button type="button" class="ghost" data-celular-leitor-agrupamento>${celularLeitorLabel()}</button>`;
+}
 // Campo de bipagem -> como enviar. pallet: Enter no input; agrupamento/wms/bag: submit do form; triagem: abre o laudo.
 const CELULAR_LEITOR_CAMPOS = [
   { selector: "#scanInput", kind: "pallet" },
@@ -15324,6 +15340,7 @@ function celularLeitorLabel() {
 function refreshCelularLeitorButton() {
   const button = $("#celularLeitorButton");
   if (button) button.textContent = celularLeitorLabel();
+  document.querySelectorAll("[data-celular-leitor-agrupamento]").forEach((item) => { item.textContent = celularLeitorLabel(); });
 }
 
 function closeCelularLeitorModal() {
@@ -15369,13 +15386,13 @@ function startCelularLeitor({ token, url, expiraEm, conectado = false, resultado
 }
 
 function initCelularLeitor() {
-  if (!CELULAR_LEITOR_ATIVO) {
+  if (!celularLeitorLigado()) {
     // Pareamento guardado de antes do desligamento: descarta para o PC nao ficar ouvindo o celular.
     try { sessionStorage.removeItem(CELULAR_LEITOR_STORAGE); } catch { /* sem sessionStorage */ }
     $("#celularLeitorButton")?.classList.add("hidden");
     return;
   }
-  $("#celularLeitorButton")?.classList.remove("hidden");
+  $("#celularLeitorButton")?.classList.toggle("hidden", !CELULAR_LEITOR_ATIVO);
   if (state.celularLeitor) return;
   try {
     const saved = JSON.parse(sessionStorage.getItem(CELULAR_LEITOR_STORAGE) || "null");
@@ -15442,11 +15459,12 @@ function celularLeitorVisivel(el) {
 // Campo de bipagem aberto agora: o focado se estiver na lista, senao o primeiro visivel.
 function celularLeitorCampo() {
   const lista = CELULAR_LEITOR_CAMPOS
+    .filter((campo) => CELULAR_LEITOR_ATIVO || campo.kind === "agrupamento")
     .map((campo) => ({ ...campo, el: $(campo.selector) }))
     .filter((campo) => celularLeitorVisivel(campo.el));
   const ativo = document.activeElement;
   // Fora das telas conhecidas, faz o que o leitor faria: digita no campo de texto focado e da Enter.
-  if (!lista.length) return celularLeitorCampoTexto(ativo) ? { selector: "", kind: "generico", el: ativo } : null;
+  if (!lista.length) return CELULAR_LEITOR_ATIVO && celularLeitorCampoTexto(ativo) ? { selector: "", kind: "generico", el: ativo } : null;
   const campo = lista.find((item) => item.el === ativo) || lista[0];
   if (campo.kind !== "wms") return campo;
   // Entrada WMS: primeiro o codigo do produto, depois a posicao. Com o codigo ja digitado (ou so a posicao), vai para a posicao.

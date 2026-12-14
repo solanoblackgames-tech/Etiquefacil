@@ -86,12 +86,21 @@ test("celular leitor: conferencia de lote sem planilha e campo focado", () => {
   assert.match(functionSource("submitCelularLeitorCodigo"), /campo\.kind === "generico"/);
 });
 
-test("celular leitor desligado: botao escondido e pareamento guardado e descartado", () => {
+test("celular leitor: fora do topo, so no agrupamento com botao na tela", () => {
   assert.match(source, /const CELULAR_LEITOR_ATIVO = false;/);
+  assert.match(source, /const CELULAR_LEITOR_SO_AGRUPAMENTO = true;/);
   assert.match(html, /id="celularLeitorButton" class="ghost hidden"/);
   const init = functionSource("initCelularLeitor");
-  const gate = init.indexOf("if (!CELULAR_LEITOR_ATIVO)");
+  const gate = init.indexOf("if (!celularLeitorLigado())");
   assert.ok(gate >= 0 && gate < init.indexOf("startCelularLeitor"), "desligado retorna antes de religar o pareamento");
   assert.match(init, /sessionStorage\.removeItem\(CELULAR_LEITOR_STORAGE\)/);
-  assert.match(init, /classList\.add\("hidden"\)/);
+  assert.match(init, /toggle\("hidden", !CELULAR_LEITOR_ATIVO\)/);
+  // So o campo do agrupamento recebe o que o celular le; sem campo generico.
+  const campo = functionSource("celularLeitorCampo");
+  assert.match(campo, /CELULAR_LEITOR_ATIVO \|\| campo\.kind === "agrupamento"/);
+  assert.match(campo, /CELULAR_LEITOR_ATIVO && celularLeitorCampoTexto/);
+  // Botao dentro do agrupamento abre o mesmo pareamento.
+  assert.match(source, /celularLeitorAgrupamentoButtonMarkup\(\)/);
+  assert.match(source, /closest\("\[data-celular-leitor-agrupamento\]"\)\) \{\n    handleCelularLeitorButtonClick\(\);/);
+  assert.match(functionSource("refreshCelularLeitorButton"), /data-celular-leitor-agrupamento/);
 });
