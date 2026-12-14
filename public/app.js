@@ -15295,6 +15295,9 @@ function receiveCelularFoto(entry) {
 const CELULAR_LEITOR_POLL_MS = 1000;
 const CELULAR_LEITOR_ESPERA_MS = 4000;
 const CELULAR_LEITOR_STORAGE = "etiquefacil.celularLeitor";
+// Desligado em 14/12/2026: o botao no topo confundia o operador com o celular da foto do laudo.
+// Os produtos devem entrar pela planilha; para religar, troque para true.
+const CELULAR_LEITOR_ATIVO = false;
 // Campo de bipagem -> como enviar. pallet: Enter no input; agrupamento/wms/bag: submit do form; triagem: abre o laudo.
 const CELULAR_LEITOR_CAMPOS = [
   { selector: "#scanInput", kind: "pallet" },
@@ -15366,6 +15369,13 @@ function startCelularLeitor({ token, url, expiraEm, conectado = false, resultado
 }
 
 function initCelularLeitor() {
+  if (!CELULAR_LEITOR_ATIVO) {
+    // Pareamento guardado de antes do desligamento: descarta para o PC nao ficar ouvindo o celular.
+    try { sessionStorage.removeItem(CELULAR_LEITOR_STORAGE); } catch { /* sem sessionStorage */ }
+    $("#celularLeitorButton")?.classList.add("hidden");
+    return;
+  }
+  $("#celularLeitorButton")?.classList.remove("hidden");
   if (state.celularLeitor) return;
   try {
     const saved = JSON.parse(sessionStorage.getItem(CELULAR_LEITOR_STORAGE) || "null");
