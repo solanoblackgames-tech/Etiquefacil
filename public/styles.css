@@ -9133,3 +9133,24 @@ h3 {
 .celular-modal-box p {
   margin: 0;
 }
+
+/* Codigo bipado que nao existe no lote: escolher a linha da lista */
+.link-code-list {
+  display: grid;
+  gap: 6px;
+  max-height: 50vh;
+  overflow-y: auto;
+  margin-top: 10px;
+}
+
+.link-code-option {
+  display: grid;
+  gap: 2px;
+  text-align: left;
+  padding: 10px 12px;
+}
+
+.link-code-option span {
+  font-size: 0.85em;
+  opacity: 0.75;
+}
