@@ -133,6 +133,7 @@ import {
   getUserLotSummaries,
   hasPostgres,
   incrementLotRzItemScan,
+  linkLotRzItemCode,
   listDueBlingSyncJobs,
   listTransferLots,
   listWmsExpedition,
@@ -3274,6 +3275,31 @@ app.post("/api/lots/:lotId/rz/:codigoRz/items/:itemId/increment", requireAuth, r
       result.bling = await queueScanStockEntry({ userId, lotId: req.params.lotId, codigoRz: req.params.codigoRz, item });
     }
 
+    res.json(result);
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// Codigo bipado que nao existe no lote: o operador escolhe a linha da lista e o codigo vira o
+// Codigo ML dela. A peca e contada depois pela bipagem normal, feita pela tela.
+app.post("/api/lots/:lotId/rz/:codigoRz/items/:itemId/link-code", requireAuth, requireOpenPallet, async (req, res) => {
+  try {
+    const result = await linkLotRzItemCode({
+      userId: workspaceUserId(req),
+      lotId: req.params.lotId,
+      codigoRz: req.params.codigoRz,
+      itemId: req.params.itemId,
+      codigoMl: req.body?.codigoMl
+    });
+    await recordOperatorActivity(req.session.user, "link_scan_code", {
+      lotId: req.params.lotId,
+      codigoRz: req.params.codigoRz,
+      itemId: req.params.itemId,
+      productId: result.product?.id || "",
+      codigoMl: result.product?.codigoMl || "",
+      previousCodigoMl: result.previousCodigoMl
+    });
     res.json(result);
   } catch (error) {
     sendError(res, error);

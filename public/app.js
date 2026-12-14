@@ -11424,6 +11424,15 @@ async function scanCurrent(lotId, codigoRz, codigoMlFromButton = "", { triggerBu
       body: JSON.stringify({ codigoMl, autoStockEntry: true })
     });
     const message = $("#scanMessage");
+    if (["desconhecido", "historico"].includes(response.scan.status)) {
+      const linked = await offerLinkScannedCode(lotId, codigoRz, codigoMl, response.lot);
+      if (linked === "linked") {
+        // Conta a peca pela bipagem normal (entrada no Bling, etiqueta), agora caindo na linha.
+        state.scanQueue.unshift({ lotId, codigoRz, codigoMl, stayOnRz });
+        return;
+      }
+      if (linked === "cancelled") return;
+    }
     if (response.scan.status === "desconhecido") {
       playScanFeedback("error");
       await createManualExternalExcessFromScan(lotId, codigoRz, codigoMl);
@@ -11524,6 +11533,130 @@ async function handleScanStockEntrySync(lotId, codigoRz, codigoMl, scanResponse,
         : `Bipagem registrada e entrada lançada no Bling (${scanResponse.bling.deposito?.descricao || "Geral"}).`,
   failed ? "error" : "success");
   return scanResponse.bling;
+}
+
+// Lista sem o codigo da etiqueta (ex.: eShop do Mercado Livre): antes de cadastrar excedente,
+// o operador diz se a caixa e de uma linha da lista. O codigo vira o Codigo ML dessa linha.
+function linkableSheetItems(lot, codigoRz) {
+  return (lot?.items || [])
+    .filter((item) => {
+      const product = item.product || {};
+      const pending = Number(item.qtdEsperada || 0) - Number(item.qtdConferida || 0);
+      return item.codigoRz === codigoRz
+        && (product.origem || "planilha") === "planilha"
+        && ["esperado", "excedente_outro_rz"].includes(item.tipoItem)
+        && pending > 0;
+    })
+    .map((item) => ({
+      itemId: item.id,
+      sku: item.product?.sku || "",
+      descricao: item.product?.descricao || item.product?.sku || "",
+      pending: Number(item.qtdEsperada || 0) - Number(item.qtdConferida || 0)
+    }))
+    .sort((a, b) => a.descricao.localeCompare(b.descricao, "pt-BR"));
+}
+
+// Resolve "linked", "excess" (nao esta na lista: segue para o cadastro) ou "cancelled".
+async function offerLinkScannedCode(lotId, codigoRz, codigoMl, lot) {
+  const candidates = linkableSheetItems(lot, codigoRz);
+  if (!candidates.length) return "excess";
+  playScanFeedback("warning");
+  const choice = await askLinkScannedCode(codigoMl, candidates);
+  if (choice === "excess") return "excess";
+  if (!choice) {
+    setScanFeedback("Bipagem cancelada. Nada foi registrado.", "warning");
+    return "cancelled";
+  }
+  try {
+    await api(`/api/lots/${lotId}/rz/${encodeURIComponent(codigoRz)}/items/${encodeURIComponent(choice.itemId)}/link-code`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ codigoMl })
+    });
+  } catch (error) {
+    setScanFeedback(error.message, "error", { sound: true });
+    return "cancelled";
+  }
+  setScanFeedback(`Código ${codigoMl} ligado ao ${choice.sku}. Registrando a bipagem...`, "success");
+  return "linked";
+}
+
+function askLinkScannedCode(codigoMl, candidates) {
+  return new Promise((resolve) => {
+    const modal = $("#decisionModal");
+    const titleEl = $("#decisionTitle");
+    const bodyEl = $("#decisionBody");
+    const fieldsEl = $("#decisionFields");
+    const actionsEl = $("#decisionActions");
+
+    const finish = (result) => {
+      modal.classList.add("hidden");
+      modal.onkeydown = null;
+      modal.onclick = null;
+      fieldsEl.oninput = null;
+      titleEl.textContent = "";
+      bodyEl.innerHTML = "";
+      fieldsEl.innerHTML = "";
+      actionsEl.innerHTML = "";
+      resolve(result);
+    };
+
+    const renderList = (filter = "") => {
+      const terms = normalizeLooseText(filter).split(/\s+/).filter(Boolean);
+      const visible = candidates.filter((candidate) => {
+        const text = normalizeLooseText(`${candidate.descricao} ${candidate.sku}`);
+        return terms.every((term) => text.includes(term));
+      });
+      bodyEl.innerHTML = `
+        <p>O código <strong>${escapeHtml(codigoMl)}</strong> não está no lote. Esta caixa é de qual produto da lista?</p>
+        <div class="link-code-list">
+          ${visible.map((candidate) => `
+            <button type="button" class="ghost link-code-option" data-link-item="${escapeHtml(candidate.itemId)}">
+              <strong>${escapeHtml(candidate.descricao)}</strong>
+              <span>${escapeHtml(candidate.sku)} · faltam ${candidate.pending}</span>
+            </button>
+          `).join("") || "<p>Nenhum produto da lista com esse nome.</p>"}
+        </div>
+      `;
+    };
+
+    titleEl.textContent = "Código não encontrado";
+    fieldsEl.innerHTML = `
+      <label data-field-name="filtro">
+        Procurar na lista
+        <input name="filtro" placeholder="Ex.: L3250, 584, Switch" autocomplete="off" />
+      </label>
+    `;
+    actionsEl.innerHTML = `
+      <button type="button" class="ghost" data-link-action="excess">Não está na lista: cadastrar excedente</button>
+      <button type="button" class="ghost" data-link-action="cancel">Cancelar</button>
+    `;
+    renderList();
+
+    fieldsEl.oninput = (event) => renderList(event.target.value);
+    modal.onclick = (event) => {
+      const option = event.target.closest("[data-link-item]");
+      if (option) {
+        const candidate = candidates.find((item) => item.itemId === option.dataset.linkItem);
+        if (candidate) finish(candidate);
+        return;
+      }
+      const action = event.target.closest("[data-link-action]")?.dataset.linkAction;
+      if (action === "excess") finish("excess");
+      if (action === "cancel") finish(null);
+    };
+    modal.onkeydown = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        finish(null);
+      }
+      // Leitor bipando com a janela aberta: Enter nao escolhe nada sozinho.
+      if (event.key === "Enter" && event.target?.tagName === "INPUT") event.preventDefault();
+    };
+
+    modal.classList.remove("hidden");
+    fieldsEl.querySelector("input")?.focus();
+  });
 }
 
 async function createManualExternalExcessFromScan(lotId, codigoRz, codigoMl) {

@@ -6604,6 +6604,92 @@ export async function incrementLotRzItemScan({ userId, lotId, codigoRz, itemId }
   return { scan, item: { ...item, product }, product, lot: summarizeLot(scopeDbToLotRz(db, lot.id, codigoRz), lot, true) };
 }
 
+// Lista sem o codigo da etiqueta (ex.: eShop do Mercado Livre): o operador bipa a caixa, o codigo
+// nao existe no lote e ele escolhe a linha da lista. O codigo vira o Codigo ML da linha, para as
+// proximas caixas cairem nela em vez de virar excedente duplicado. Nao conta a peca: a tela bipa
+// de novo pelo caminho normal (entrada no Bling, etiqueta).
+function isSheetProduct(product) {
+  return (product?.origem || "planilha") === "planilha";
+}
+
+function codeOwnerSku(products, productId, code) {
+  const owner = products.find((candidate) =>
+    candidate.id !== productId && (normalizeCode(candidate.codigoMl) === code || normalizeCode(candidate.sku) === code)
+  );
+  return owner ? owner.sku || owner.codigoMl || "outro produto" : "";
+}
+
+export async function linkLotRzItemCode({ userId, lotId, codigoRz, itemId, codigoMl }) {
+  await ensureStore();
+  const code = normalizeCode(codigoMl);
+  if (!code) throw new Error("Informe o codigo bipado.");
+  if (hasPostgres()) return linkLotRzItemCodePg({ userId, lotId, codigoRz, itemId, code });
+
+  const db = await readDb();
+  const lot = getUserLotFromDb(db, userId, lotId);
+  if (!lot) throw notFound("Lote nao encontrado.");
+  const item = (db.rzItems || []).find((candidate) => candidate.id === itemId && candidate.lotId === lot.id && candidate.codigoRz === codigoRz);
+  if (!item) throw notFound("Item nao encontrado nesta RZ.");
+  const lotProducts = (db.products || []).filter((candidate) => candidate.lotId === lot.id);
+  const product = lotProducts.find((candidate) => candidate.id === item.productId);
+  if (!product) throw notFound("Produto nao encontrado neste lote.");
+  if (!isSheetProduct(product)) throw new Error("So linhas da lista podem receber o codigo bipado.");
+  const ownerSku = codeOwnerSku(lotProducts, product.id, code);
+  if (ownerSku) throw new Error(`Este codigo ja pertence ao SKU ${ownerSku} neste lote.`);
+
+  const previousCodigoMl = product.codigoMl || "";
+  product.codigoMl = code;
+  await writeDb(db);
+  return { product, previousCodigoMl };
+}
+
+async function linkLotRzItemCodePg({ userId, lotId, codigoRz, itemId, code }) {
+  const client = await getPgPool().connect();
+  try {
+    await client.query("begin");
+    const lotResult = await client.query("select * from lots where id = $1 and user_id = $2 limit 1", [lotId, userId]);
+    const lot = lotResult.rows[0] && lotFromRow(lotResult.rows[0]);
+    if (!lot) throw notFound("Lote nao encontrado.");
+    const productResult = await client.query(
+      `
+        select p.*
+        from rz_items ri
+        join products p on p.id = ri.product_id
+        where ri.id = $1 and ri.lot_id = $2 and ri.codigo_rz = $3
+        limit 1
+        for update of p
+      `,
+      [itemId, lot.id, codigoRz]
+    );
+    const row = productResult.rows[0];
+    if (!row) throw notFound("Item nao encontrado nesta RZ.");
+    const product = productFromRow(row);
+    if (!isSheetProduct(product)) throw new Error("So linhas da lista podem receber o codigo bipado.");
+    const ownerResult = await client.query(
+      `
+        select sku, codigo_ml
+        from products
+        where lot_id = $1
+          and id <> $2
+          and (upper(trim(codigo_ml)) = $3 or upper(trim(sku)) = $3)
+        limit 1
+      `,
+      [lot.id, product.id, code]
+    );
+    const owner = ownerResult.rows[0];
+    if (owner) throw new Error(`Este codigo ja pertence ao SKU ${owner.sku || owner.codigo_ml || "outro produto"} neste lote.`);
+
+    await client.query("update products set codigo_ml = $1 where id = $2", [code, product.id]);
+    await client.query("commit");
+    return { product: { ...product, codigoMl: code }, previousCodigoMl: product.codigoMl || "" };
+  } catch (error) {
+    await client.query("rollback");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 export async function decrementLotRzScan({ userId, lotId, codigoRz, codigoMl }) {
   await ensureStore();
   const normalizedMl = normalizeCode(codigoMl);
