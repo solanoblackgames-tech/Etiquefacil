@@ -11541,11 +11541,9 @@ function linkableSheetItems(lot, codigoRz) {
   return (lot?.items || [])
     .filter((item) => {
       const product = item.product || {};
-      const pending = Number(item.qtdEsperada || 0) - Number(item.qtdConferida || 0);
       return item.codigoRz === codigoRz
         && (product.origem || "planilha") === "planilha"
-        && ["esperado", "excedente_outro_rz"].includes(item.tipoItem)
-        && pending > 0;
+        && ["esperado", "excedente_outro_rz"].includes(item.tipoItem);
     })
     .map((item) => ({
       itemId: item.id,
@@ -11553,7 +11551,8 @@ function linkableSheetItems(lot, codigoRz) {
       descricao: item.product?.descricao || item.product?.sku || "",
       pending: Number(item.qtdEsperada || 0) - Number(item.qtdConferida || 0)
     }))
-    .sort((a, b) => a.descricao.localeCompare(b.descricao, "pt-BR"));
+    // Linhas com peca faltando primeiro; as completas ficam no fim (lote que chega com peca a mais).
+    .sort((a, b) => (b.pending > 0) - (a.pending > 0) || a.descricao.localeCompare(b.descricao, "pt-BR"));
 }
 
 // Resolve "linked", "excess" (nao esta na lista: segue para o cadastro) ou "cancelled".
@@ -11613,7 +11612,7 @@ function askLinkScannedCode(codigoMl, candidates) {
           ${visible.map((candidate) => `
             <button type="button" class="ghost link-code-option" data-link-item="${escapeHtml(candidate.itemId)}">
               <strong>${escapeHtml(candidate.descricao)}</strong>
-              <span>${escapeHtml(candidate.sku)} · faltam ${candidate.pending}</span>
+              <span>${escapeHtml(candidate.sku)} · ${candidate.pending > 0 ? `faltam ${candidate.pending}` : "já completo"}</span>
             </button>
           `).join("") || "<p>Nenhum produto da lista com esse nome.</p>"}
         </div>
