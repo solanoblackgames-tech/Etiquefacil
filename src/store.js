@@ -5351,28 +5351,6 @@ export async function reportTransferLotDivergence({ userId = null, transferLotId
   return { report, lot: userId ? await getTransferLotDetail(userId, transferLotId) : await getPublicTransferLotDetail(transferLotId) };
 }
 
-async function buildTransferLotWithAutomaticNamePg({ userId, descricao = "", depositoOrigem, depositoDestino, type = "transferencia", createdByUserId = null }) {
-  const creatorId = createdByUserId || userId;
-  const [creatorResult, sequenceResult] = await Promise.all([
-    query("select * from users where id = $1 limit 1", [creatorId]),
-    query(
-      "select count(*)::int as total from transfer_lots where user_id = $1 and coalesce(created_by_user_id, user_id) = $2",
-      [userId, creatorId]
-    )
-  ]);
-  const creator = creatorResult.rows[0] ? userFromRow(creatorResult.rows[0]) : null;
-  return buildTransferLotRecord({
-    userId,
-    descricao,
-    depositoOrigem,
-    depositoDestino,
-    type,
-    createdByUserId,
-    creator,
-    sequence: Number(sequenceResult.rows[0]?.total || 0) + 1
-  });
-}
-
 function buildTransferLotWithAutomaticName(db, { userId, descricao = "", depositoOrigem, depositoDestino, type = "transferencia", createdByUserId = null }) {
   const creatorId = createdByUserId || userId;
   const creator = (db.users || []).find((user) => user.id === creatorId) || null;
@@ -5453,6 +5431,39 @@ function formatCompactDate(value) {
   return `${day}${month}${year}`;
 }
 
+// Nome do agrupamento criado a mao: "KEV-141226-03" (3 letras do criador, data BRT, numero do dia na conta).
+// A triagem continua usando formatTransferLotName (nome antigo).
+export function transferLotInitials(name) {
+  const letters = String(name || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^A-Za-z]/g, "")
+    .toUpperCase();
+  return letters.length >= 3 ? letters.slice(0, 3) : "OPR";
+}
+
+export function transferLotBrtDate(value = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", year: "2-digit" })
+    .formatToParts(new Date(value))
+    .reduce((acc, part) => ({ ...acc, [part.type]: part.value }), {});
+  return `${parts.day}${parts.month}${parts.year}`;
+}
+
+export function formatManualTransferLotName({ creator = null, sequence = 1, createdAt = new Date().toISOString() }) {
+  return `${transferLotInitials(creator?.name)}-${transferLotBrtDate(createdAt)}-${String(sequence).padStart(2, "0")}`;
+}
+
+function nextManualTransferLotSequenceJson(db, { userId, datePart }) {
+  const pattern = new RegExp(`^[A-Z]{3}-${datePart}-(\\d+)$`);
+  let max = 0;
+  for (const lot of db.transferLots || []) {
+    if (lot.userId !== userId) continue;
+    const match = pattern.exec(String(lot.name || ""));
+    if (match) max = Math.max(max, Number(match[1]));
+  }
+  return max + 1;
+}
+
 export async function createTransferLot({ userId, descricao = "", depositoOrigem, depositoDestino, type = "transferencia", tipo = "", createdByUserId = null, bagDestination = "" }) {
   await ensureStore();
   type = normalizeTransferLotType(type || tipo);
@@ -5475,17 +5486,38 @@ export async function createTransferLot({ userId, descricao = "", depositoOrigem
   if (type === "transferencia" && normalizeText(depositoOrigemValue) === normalizeText(depositoDestinoValue)) throw new Error("Origem e destino precisam ser diferentes.");
 
   if (hasPostgres()) {
-    const lot = await buildTransferLotWithAutomaticNamePg({
-      userId,
-      descricao,
-      depositoOrigem: depositoOrigemValue,
-      depositoDestino: depositoDestinoValue,
-      type,
-      createdByUserId
-    });
-    applyBagFieldsToLot(lot, bagDestination, bagWms);
-    await insertTransferLotRows(null, [lot]);
-    return summarizeTransferLot(lot, [], [], bagSettings);
+    await ensureTransferLotTriageColumnsPg(); // DDL fora da transacao (memoizado por processo)
+    const client = await getPgPool().connect();
+    try {
+      await client.query("begin");
+      // serializa a numeracao do dia por conta
+      await client.query("select pg_advisory_xact_lock(hashtext($1))", [`agrup:${userId}`]);
+      const creatorResult = await client.query("select * from users where id = $1 limit 1", [createdByUserId || userId]);
+      const creator = creatorResult.rows[0] ? userFromRow(creatorResult.rows[0]) : null;
+      const lot = buildTransferLotRecord({
+        userId,
+        descricao,
+        depositoOrigem: depositoOrigemValue,
+        depositoDestino: depositoDestinoValue,
+        type,
+        createdByUserId,
+        creator
+      });
+      const maxResult = await client.query(
+        "select max(substring(name from '-(\\d+)$')::int) as max from transfer_lots where user_id = $1 and name ~ ('^[A-Z]{3}-' || $2::text || '-\\d+$')",
+        [userId, transferLotBrtDate(lot.createdAt)]
+      );
+      lot.name = formatManualTransferLotName({ creator, sequence: Number(maxResult.rows[0]?.max || 0) + 1, createdAt: lot.createdAt });
+      applyBagFieldsToLot(lot, bagDestination, bagWms);
+      await insertTransferLotRows(client, [lot]);
+      await client.query("commit");
+      return summarizeTransferLot(lot, [], [], bagSettings);
+    } catch (error) {
+      await client.query("rollback").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   const db = await readDb();
@@ -5496,6 +5528,11 @@ export async function createTransferLot({ userId, descricao = "", depositoOrigem
     depositoDestino: depositoDestinoValue,
     type,
     createdByUserId
+  });
+  lot.name = formatManualTransferLotName({
+    creator: (db.users || []).find((user) => user.id === (createdByUserId || userId)) || null,
+    sequence: nextManualTransferLotSequenceJson(db, { userId, datePart: transferLotBrtDate(lot.createdAt) }),
+    createdAt: lot.createdAt
   });
   applyBagFieldsToLot(lot, bagDestination, bagWms);
   db.transferLots.push(lot);

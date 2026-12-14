@@ -6287,6 +6287,96 @@ h3 {
   width: 25.5mm;
 }
 
+.transfer-qr-label.transfer-qr-label-large {
+  align-content: start;
+  border: 0.5mm solid #111;
+  gap: 2.5mm;
+  grid-template-columns: 1fr;
+  grid-template-rows: auto auto 1fr;
+  height: 150mm;
+  justify-items: center;
+  padding: 6mm 4mm 4mm;
+  text-align: center;
+  width: 100mm;
+}
+
+.transfer-qr-label-large .transfer-label-header {
+  align-items: center;
+  flex-direction: column;
+  gap: 1.5mm;
+  grid-column: auto;
+  width: 100%;
+}
+
+.transfer-qr-label-large .transfer-label-header strong {
+  font-size: 15px;
+  letter-spacing: 0.4mm;
+}
+
+.transfer-qr-label-large .transfer-label-header .transfer-label-name {
+  font-size: 36px;
+  font-weight: 900;
+  line-height: 1.05;
+  max-width: 100%;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+
+.transfer-qr-label.transfer-qr-label-large img {
+  align-self: center;
+  height: 78mm;
+  width: 78mm;
+}
+
+.transfer-qr-label-large .transfer-label-info {
+  align-self: end;
+  display: grid;
+  gap: 1.5mm;
+  min-width: 0;
+  width: 100%;
+}
+
+.transfer-qr-label-large .transfer-label-info p {
+  font-size: 14px;
+  max-height: none;
+  font-weight: 700;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.transfer-qr-label-large .transfer-label-info dl {
+  display: grid;
+  gap: 1mm;
+  margin: 0;
+  text-align: left;
+}
+
+.transfer-qr-label-large .transfer-label-info dl > div {
+  align-items: baseline;
+  display: flex;
+  gap: 2mm;
+}
+
+.transfer-qr-label-large .transfer-label-info dt {
+  flex: 0 0 20mm;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.transfer-qr-label-large .transfer-label-info dd {
+  font-size: 16px;
+  font-weight: 800;
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.transfer-qr-label-large .transfer-label-info small {
+  font-size: 8px;
+  overflow-wrap: anywhere;
+}
+
 .rz-qr-label {
   align-items: center;
   background: #fff;
@@ -7394,6 +7484,13 @@ h3 {
   body.printing-large-qr-label .label-modal,
   body.printing-large-qr-label .label-stage {
     height: 150mm;
+    width: 100mm;
+  }
+
+  .transfer-qr-label.transfer-qr-label-large {
+    border: 0;
+    height: 150mm;
+    padding: 6mm 4mm 4mm;
     width: 100mm;
   }
 

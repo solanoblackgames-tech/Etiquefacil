@@ -9387,11 +9387,12 @@ async function createTransferLot(event) {
     form.reset();
     updateTransferTypeFields();
     $("#transferMessage").style.color = "#0f766e";
+    const createdName = response.lot?.name ? ` ${response.lot.name}` : "";
     $("#transferMessage").textContent = payload.type === "leilao"
-      ? "Agrupamento de leilao criado. Bipe etiquetas de triagem ou SKUs."
+      ? `Agrupamento de leilao${createdName} criado. Bipe etiquetas de triagem ou SKUs.`
       : payload.bagDestination
-        ? "Bag criada. Pode comecar a bipar."
-        : "Agrupamento de transferencia criado. Pode comecar a bipar.";
+        ? `Bag${createdName} criada. Pode comecar a bipar.`
+        : `Agrupamento${createdName} criado. Pode comecar a bipar.`;
     // A criacao ja retorna o detalhe completo: abra a bipagem sem depender
     // de outras duas consultas, que podem falhar depois de o lote ser salvo.
     state.selectedTransferLotId = response.lot.id;
@@ -10131,11 +10132,13 @@ function showTransferQrLabel(transferLotId) {
   state.labelMeta = null;
   state.labelQuantity = 1;
   state.labelReturnFocusSelectors = currentLabelReturnFocusSelectors();
+  // agrupamento comum sai em 100x150 (nome grande para achar sem ler o QR); bag segue no formato pequeno
+  state.labelLargeQr = !lot?.bagDestination;
   state.labelPrintMarkup = lot?.bagDestination ? bagQrLabelMarkup(lot) : `
-    <section class="transfer-qr-label">
+    <section class="transfer-qr-label transfer-qr-label-large">
       <header class="transfer-label-header">
         <strong>AGRUPAMENTO</strong>
-        <span>${escapeHtml(lot?.name || transferLotId)}</span>
+        <span class="transfer-label-name">${escapeHtml(lot?.name || transferLotId)}</span>
       </header>
       <img src="/api/transfer-lots/${encodeURIComponent(transferLotId)}/qr.svg" alt="QR Code do agrupamento" />
       <div class="transfer-label-info">
