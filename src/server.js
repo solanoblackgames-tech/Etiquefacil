@@ -1158,6 +1158,7 @@ app.get("/api/triage/lookup", requireAuth, requireTriageAccess, async (req, res)
 
     const localProduct = await lookupTriageProduct(userId, code);
     // Bipagem usa cadastro local; Bling recebe depois de salvar.
+    if (localProduct?.ambiguous) return res.json({ product: null, candidates: localProduct.candidates });
     res.json({ product: localProduct || null });
   } catch (error) {
     sendError(res, error);

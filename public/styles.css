@@ -1714,6 +1714,13 @@ h3 {
   color: var(--muted);
 }
 
+.triage-lookup-preview .triage-candidate {
+  display: grid;
+  gap: 2px;
+  text-align: left;
+  width: 100%;
+}
+
 .triage-layout {
   grid-column: 1 / -1;
   grid-template-columns: minmax(300px, 0.28fr) minmax(760px, 1fr);

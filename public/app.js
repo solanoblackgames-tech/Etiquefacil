@@ -38,6 +38,7 @@ const state = {
   expedition: { orders: [], stock: [], totalStock: 0 },
   selectedExpeditionOrderId: null,
   triageItems: [],
+  triageCandidates: [],
   triageFilters: {
     operator: "",
     status: "",
@@ -522,6 +523,7 @@ function bindEvents() {
     event.preventDefault();
     event.currentTarget.form?.requestSubmit();
   });
+  $("#triageLookupPreview")?.addEventListener("click", handleTriageCandidateClick);
   $("#triageItems").addEventListener("click", handleTriageItemsClick);
   $("#triageFilterForm").addEventListener("change", handleTriageFilterChange);
   $("#triageFilterForm").addEventListener("click", handleTriageFilterClick);
@@ -14196,10 +14198,53 @@ async function createTriageItem(event) {
   } catch (error) {
     $("#triageMessage").style.color = "";
     $("#triageMessage").textContent = error.message;
+    if (error.code === "TRIAGE_CODE_AMBIGUOUS") {
+      // Nao limpa o form: mostra os modelos possiveis para o operador escolher.
+      await showTriageCandidatesForCode(String(form.elements?.sku?.value || "").trim());
+      // Limpa o SKU: a proxima bipagem nao pode grudar no codigo ambiguo; o clique no modelo preenche o SKU certo.
+      if (form.elements?.sku) form.elements.sku.value = "";
+    }
     schedulePrimaryInputFocus(["#triageCreateForm input[name='sku']"]);
   } finally {
     state.creatingTriageItem = 0;
   }
+}
+
+async function showTriageCandidatesForCode(code) {
+  if (!code) return;
+  try {
+    const response = await api(`/api/triage/lookup?code=${encodeURIComponent(code)}`);
+    if (response.candidates?.length) renderTriageCandidates(response.candidates);
+  } catch {
+    // A mensagem do erro original continua na tela.
+  }
+}
+
+function renderTriageCandidates(candidates) {
+  const wrapper = $("#triageLookupPreview");
+  if (!wrapper) return;
+  state.triageCandidates = candidates;
+  wrapper.classList.remove("hidden");
+  wrapper.innerHTML = `
+    <strong>Este codigo serve para mais de um modelo. Escolha:</strong>
+    ${candidates.map((candidate, index) => `
+      <button type="button" class="ghost triage-candidate" data-triage-candidate="${index}">
+        <b>${index + 1}. ${escapeHtml(candidate.descricao || "Sem descricao")}</b>
+        <small>SKU ${escapeHtml(candidate.sku || "-")} · Lote ${escapeHtml(candidate.sourceLotName || "-")}</small>
+      </button>
+    `).join("")}
+  `;
+}
+
+function handleTriageCandidateClick(event) {
+  const button = event.target.closest("[data-triage-candidate]");
+  if (!button) return;
+  const candidate = state.triageCandidates[Number(button.dataset.triageCandidate)];
+  if (!candidate) return;
+  const form = $("#triageCreateForm");
+  fillTriageProduct(candidate);
+  renderTriageLookupPreview(candidate);
+  form.requestSubmit();
 }
 
 const TRIAGE_CREATE_LOCK_MS = 45000;
@@ -14223,6 +14268,10 @@ async function hydrateTriageProductFromSku(form, { showNotFound = false } = {}) 
     return null;
   }
   if (String(form?.elements?.sku?.value || "").trim() !== sku) return null;
+  if (response.candidates?.length) {
+    renderTriageCandidates(response.candidates);
+    return null;
+  }
   if (response.product) {
     fillTriageProduct(response.product);
     renderTriageLookupPreview(response.product);
@@ -14266,6 +14315,11 @@ async function lookupTriageCode() {
       schedulePrimaryInputFocus(["#triageCreateForm input[name='sku']"]);
       return { item: response.item };
     }
+    if (response.candidates?.length) {
+      renderTriageCandidates(response.candidates);
+      schedulePrimaryInputFocus(["#triageCreateForm input[name='sku']"]);
+      return null;
+    }
     if (!response.product) {
       renderTriageLookupPreview(null, "Etiqueta ou lacre nao encontrado.");
       schedulePrimaryInputFocus(["#triageCreateForm input[name='sku']"]);
@@ -14303,6 +14357,7 @@ function fillTriageProduct(product) {
 }
 
 function renderTriageLookupPreview(product, message = "") {
+  state.triageCandidates = [];
   const wrapper = $("#triageLookupPreview");
   if (!wrapper) return;
   if (!product && !message) {
