@@ -11423,6 +11423,7 @@ async function scanCurrent(lotId, codigoRz, codigoMlFromButton = "", { triggerBu
 
   try {
     state.pendingScan = true;
+    hideScannedProductPopup();
     const scanButton = $("#scanButton");
     if (scanButton) scanButton.disabled = true;
     if (triggerButton) triggerButton.disabled = true;
@@ -11476,6 +11477,7 @@ async function scanCurrent(lotId, codigoRz, codigoMlFromButton = "", { triggerBu
           afterPrint: () => handleScanStockEntrySync(lotId, codigoRz, codigoMl, response, { printed: true, render })
         });
       } else if (scannedProduct) {
+        showScannedProductPopup(scannedProduct, { lot: response.lot, codigoRz, isExcess });
         await handleScanStockEntrySync(lotId, codigoRz, codigoMl, response, { render });
       }
     }
@@ -11526,6 +11528,45 @@ function playScanFeedback(tone) {
   page.classList.remove("scan-flash-success", "scan-flash-warning", "scan-flash-error");
   void page.offsetWidth;
   page.classList.add(`scan-flash-${tone}`);
+}
+
+// Sem "Imprimir ao bipar" a janela de revisao nao abre e so a borda pisca: o operador nao rola
+// a lista para ver o que contou. Mostra o modelo bipado no meio da tela por 2 segundos, sem
+// pegar o foco (o leitor continua bipando no campo).
+const SCANNED_PRODUCT_POPUP_MS = 2000;
+
+function showScannedProductPopup(product, { lot = null, codigoRz = "", isExcess = false } = {}) {
+  if (!product) return null;
+  let popup = document.getElementById("scanProductPopup");
+  if (!popup) {
+    popup = document.createElement("div");
+    popup.id = "scanProductPopup";
+    popup.className = "scan-product-popup hidden";
+    popup.setAttribute("role", "status");
+    popup.setAttribute("aria-live", "polite");
+    document.body.appendChild(popup);
+  }
+  const item = (lot?.items || []).find((entry) => entry.codigoRz === codigoRz && entry.product?.id === product.id);
+  const esperada = Number(item?.qtdEsperada || 0);
+  const conferida = Number(item?.qtdConferida || 0);
+  const count = item && esperada > 0 ? `${conferida} de ${esperada}` : item ? `${conferida} conferido(s)` : "";
+  const name = String(product.descricao || product.sku || product.codigoMl || "Produto").trim();
+  popup.innerHTML = `
+    <span class="scan-product-popup-tag">${isExcess ? "Excedente" : "Bipado"}</span>
+    <strong class="scan-product-popup-name">${escapeHtml(name)}</strong>
+    <span class="scan-product-popup-meta">${escapeHtml([product.sku ? `SKU ${product.sku}` : "", count].filter(Boolean).join(" · "))}</span>
+  `;
+  popup.classList.toggle("scan-product-popup-excess", Boolean(isExcess));
+  popup.classList.remove("hidden");
+  clearTimeout(state.scanProductPopupTimer);
+  state.scanProductPopupTimer = setTimeout(() => popup.classList.add("hidden"), SCANNED_PRODUCT_POPUP_MS);
+  return popup;
+}
+
+// Cada bipagem comeca sem o aviso anterior: um erro logo em seguida nao fica com o modelo velho na tela.
+function hideScannedProductPopup() {
+  clearTimeout(state.scanProductPopupTimer);
+  document.getElementById("scanProductPopup")?.classList.add("hidden");
 }
 
 async function handleScanStockEntrySync(lotId, codigoRz, codigoMl, scanResponse, { printed = false, render = true } = {}) {
