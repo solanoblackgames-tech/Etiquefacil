@@ -2775,6 +2775,8 @@ export async function deleteTriageItem({ userId, code, requesterUserId = null, i
   return item;
 }
 
+// Resolve o codigo bipado na triagem. Devolve null, o produto (formato triageLookupFromProduct)
+// ou { ambiguous: true, candidates } quando o codigo ML/EAN serve para mais de um modelo.
 export async function lookupTriageProduct(userId, code) {
   await ensureStore();
   const normalized = normalizeCode(code);
@@ -2787,7 +2789,11 @@ export async function lookupTriageProduct(userId, code) {
           p.*,
           l.id as lot__id,
           l.nome_arquivo as lot__nome_arquivo,
-          l.created_at as lot__created_at
+          l.created_at as lot__created_at,
+          (
+            upper(trim(p.sku)) = upper(trim($2))
+            or regexp_replace(upper(trim(p.sku)), '[^0-9A-Z .$/+%-]', '-', 'g') = upper(trim($2))
+          ) as sku_exato
         from products p
         join lots l on l.id = p.lot_id
         where l.user_id = $1
@@ -2798,18 +2804,67 @@ export async function lookupTriageProduct(userId, code) {
             or upper(trim(p.ean)) = upper(trim($2))
           )
         order by p.created_at desc
-        limit 1
+        limit 50
       `,
       [userId, normalized]
     );
-    if (productResult.rows.length) return triageLookupFromProduct(productFromRow(productResult.rows[0]), productResult.rows[0]);
-    return null;
+    return resolveTriageMatches(
+      productResult.rows.map((row) => ({
+        exact: Boolean(row.sku_exato),
+        lookup: triageLookupFromProduct(productFromRow(row), row)
+      }))
+    );
   }
 
   const db = await readDb();
-  const product = findTransferProduct(db, userId, normalized);
-  if (product) return triageLookupFromProduct(product, { lot__nome_arquivo: product.sourceLotName || "" });
-  return null;
+  return resolveTriageMatches(
+    findTransferProducts(db, userId, normalized).map((product) => ({
+      exact: normalizeCode(product.sku) === normalized || normalizeCode(code39BarcodeValue(product.sku)) === normalized,
+      lookup: triageLookupFromProduct(product, { lot__nome_arquivo: product.sourceLotName || "" })
+    }))
+  );
+}
+
+const TRIAGE_MODEL_STOP = /^(hdr\d+\w*|\d+hz|wifi\d*|usb\d*\w*|hdmi\d*\w*|ddr\d+|\d+gb|\d+tb|\d+w|\d+v|\d+mah|\d+mp|\d+pol\w*|\d+k|ger\d+|\d{4})$/;
+
+function triageModelNorm(text) {
+  return String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function triageModelTokens(normalized) {
+  return new Set(normalized.split(" ").filter((word) => word.length >= 4 && /[a-z]/.test(word) && /\d/.test(word) && !TRIAGE_MODEL_STOP.test(word)));
+}
+
+export function isSameTriageModel(descA, descB) {
+  const a = triageModelNorm(descA);
+  const b = triageModelNorm(descB);
+  if (a === b) return true;
+  const tokensA = triageModelTokens(a);
+  for (const token of triageModelTokens(b)) if (tokensA.has(token)) return true;
+  const wordsA = new Set(a.split(" ").filter(Boolean));
+  const wordsB = new Set(b.split(" ").filter(Boolean));
+  let common = 0;
+  for (const word of wordsA) if (wordsB.has(word)) common += 1;
+  const union = wordsA.size + wordsB.size - common;
+  return union > 0 && common / union >= 0.8;
+}
+
+// entries: [{ exact, lookup }] do mais novo para o mais antigo.
+export function resolveTriageMatches(entries = []) {
+  if (!entries.length) return null;
+  const exact = entries.find((entry) => entry.exact);
+  if (exact) return exact.lookup;
+  let rows = entries.map((entry) => entry.lookup);
+  const described = rows.filter((row) => String(row.descricao || "").trim());
+  if (described.length) rows = described;
+  const groups = [];
+  for (const row of rows) {
+    const group = groups.find((members) => members.some((member) => isSameTriageModel(member.descricao, row.descricao)));
+    if (group) group.push(row);
+    else groups.push([row]);
+  }
+  if (groups.length <= 1) return rows[0];
+  return { ambiguous: true, candidates: groups.map((members) => members[0]) };
 }
 
 export async function updateOperatorPasswordForOwner(ownerUserId, operatorUserId, password) {
@@ -2852,6 +2907,14 @@ async function hydrateTriageInputProduct(userId, item) {
   for (const code of lookupCodes) {
     const product = await lookupTriageProduct(userId, code);
     if (!product) continue;
+    if (product.ambiguous) {
+      // Operador ja escolheu o modelo na tela (descricao preenchida): ignora e segue.
+      if (String(item.descricao || "").trim()) continue;
+      const error = new Error(`Este codigo serve para ${product.candidates.length} modelos. Escolha o modelo na tela ou bipe o SKU da etiqueta do lote.`);
+      error.status = 409;
+      error.code = "TRIAGE_CODE_AMBIGUOUS";
+      throw error;
+    }
     return mergeTriageProductData(item, product);
   }
   return item;
@@ -12420,6 +12483,23 @@ function updateTransferLotReceivingStatus(lot, items) {
   if (hasOver) lot.status = "divergent";
   else if (allOk) lot.status = "ready_sync";
   else lot.status = "checking";
+}
+
+// Todos os produtos que batem com o codigo, do mais novo para o mais antigo (uso da triagem).
+function findTransferProducts(db, userId, code) {
+  const lots = new Map((db.lots || []).filter((lot) => lot.userId === userId).map((lot) => [lot.id, lot]));
+  const normalized = normalizeCode(code);
+  return (db.products || [])
+    .filter((candidate) => lots.has(candidate.lotId))
+    .filter(
+      (candidate) =>
+        normalizeCode(candidate.codigoMl) === normalized ||
+        normalizeCode(candidate.sku) === normalized ||
+        normalizeCode(code39BarcodeValue(candidate.sku)) === normalized ||
+        normalizeCode(candidate.ean) === normalized
+    )
+    .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))
+    .map((product) => ({ ...product, sourceLotId: product.lotId, sourceLotName: lots.get(product.lotId)?.nomeArquivo || "" }));
 }
 
 function findTransferProduct(db, userId, code) {
