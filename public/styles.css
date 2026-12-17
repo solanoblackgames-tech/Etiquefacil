@@ -9315,3 +9315,8 @@ h3 {
   font-size: 0.85em;
   opacity: 0.75;
 }
+
+.triage-videos { display: grid; gap: 6px; }
+.triage-videos p { margin: 0; font-size: 13px; }
+.triage-video-item { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.triage-video-item span { flex: 1 1 auto; }

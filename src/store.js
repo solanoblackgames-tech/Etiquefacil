@@ -9,6 +9,7 @@ import { findApprovedProductHistory, findProductHistory, getBlingProducts, summa
 import { insertRows } from "./pg-bulk.js";
 import { DEFAULT_NCM_BY_CATEGORY } from "./ncm-categories.js";
 import { normalizeWmsDeposits } from "./wms-labels.js";
+import { DIAS_RETENCAO_VIDEO, MAX_VIDEOS_POR_LAUDO, TRIAGE_VIDEOS_PURGE_SQL, TRIAGE_VIDEOS_SCHEMA_SQL, extensaoVideo, laudoNaoEncontrado, limiteVideos } from "./triage-videos.js";
 import { triageDiagnosisBlockReason } from "./triage-diagnosis-guard.js";
 import { assertLaudoFitsBag, BAG_CLOSE_OPEN_REFUSAL, BAG_CLOSE_TOTAL_REFUSAL, BAG_TOTAL_AFTER_PIECES_REFUSAL, BAG_TOTAL_MISMATCH_REFUSAL, bagDestinationOf, bagTriageItemIdsNotSentToBling, destinationDepositName, EXIT_BAG_RECEIVE_REFUSAL, findTriageDiagnosisOption, isExitBag, laudoDepositFor, normalizeText } from "./bags.js";
 import {
@@ -100,6 +101,7 @@ const emptyDb = () => ({
   catalogRejectedRequests: [],
   noSheetSuggestions: [],
   triageItems: [],
+  triageVideos: [],
   triageEvents: [],
   palletClosures: []
 });
@@ -2023,6 +2025,135 @@ export async function getTriageItem(userId, code) {
   return enrichTriageGradeComparisonFromDb(db, userId, item, lotIds);
 }
 
+// ---- Videos do laudo (uso interno, 60 dias) ----
+// Postgres: bytes em triage_videos.data (bytea). JSON (dev/teste): metadados em db.triageVideos e bytes em data/triage-videos.
+const VIDEOS_DIR = path.join(DATA_DIR, "triage-videos");
+const videoPath = (video) => path.join(VIDEOS_DIR, `${video.id}.${extensaoVideo(video.mime)}`);
+
+function videoMeta(video) {
+  return { id: video.id, triageCode: video.triageCode, mime: video.mime, size: video.size, createdAt: new Date(video.createdAt).toISOString() };
+}
+
+async function removerArquivosVideo(videos) {
+  for (const video of videos) {
+    try {
+      await fs.unlink(videoPath(video));
+    } catch (error) {
+      if (error.code !== "ENOENT") console.error("Falha ao apagar arquivo de video:", error.message);
+    }
+  }
+}
+
+export async function addTriageVideo(workspaceUserId, { triageCode, mime, buffer, createdBy = null } = {}) {
+  await ensureStore();
+  const code = normalizeCode(triageCode);
+  const id = randomUUID();
+  const size = buffer.length;
+  if (hasPostgres()) {
+    const found = await query("select id, code from triage_items where user_id = $1 and upper(code) = upper($2) limit 1", [workspaceUserId, code]);
+    if (!found.rows.length) throw laudoNaoEncontrado(code);
+    const inserted = await query(
+      `insert into triage_videos (id, user_id, triage_item_id, triage_code, mime, size, data, created_by)
+       select $1::text, $2::text, $3::text, $4::text, $5::text, $6::int, $7::bytea, $8::text
+       where (select count(*) from triage_videos where user_id = $2::text and triage_item_id = $3::text) < $9::int
+       returning id, triage_code, mime, size, created_at`,
+      [id, workspaceUserId, found.rows[0].id, found.rows[0].code, mime, size, buffer, createdBy, MAX_VIDEOS_POR_LAUDO]
+    );
+    if (!inserted.rows.length) throw limiteVideos();
+    const row = inserted.rows[0];
+    return videoMeta({ id: row.id, triageCode: row.triage_code, mime: row.mime, size: row.size, createdAt: row.created_at });
+  }
+
+  const db = await readDb();
+  const item = (db.triageItems || []).find((candidate) => candidate.userId === workspaceUserId && normalizeCode(candidate.code) === code);
+  if (!item) throw laudoNaoEncontrado(code);
+  db.triageVideos = db.triageVideos || [];
+  if (db.triageVideos.filter((video) => video.userId === workspaceUserId && video.triageItemId === item.id).length >= MAX_VIDEOS_POR_LAUDO) throw limiteVideos();
+  const video = { id, userId: workspaceUserId, triageItemId: item.id, triageCode: item.code, mime, size, createdBy, createdAt: new Date().toISOString() };
+  await fs.mkdir(VIDEOS_DIR, { recursive: true });
+  await fs.writeFile(videoPath(video), buffer);
+  db.triageVideos.push(video);
+  await writeDb(db);
+  return videoMeta(video);
+}
+
+// So metadados: nunca os bytes.
+export async function listTriageVideos(workspaceUserId, triageCode) {
+  await ensureStore();
+  const code = normalizeCode(triageCode);
+  if (hasPostgres()) {
+    // Pelo id do laudo (o codigo do laudo pode ser renomeado): devolve o codigo atual.
+    const result = await query(
+      `select v.id, t.code as triage_code, v.mime, v.size, v.created_at
+       from triage_videos v join triage_items t on t.id = v.triage_item_id
+       where v.user_id = $1 and t.user_id = $1 and upper(t.code) = upper($2)
+       order by v.created_at asc`,
+      [workspaceUserId, code]
+    );
+    return result.rows.map((row) => videoMeta({ id: row.id, triageCode: row.triage_code, mime: row.mime, size: row.size, createdAt: row.created_at }));
+  }
+  const db = await readDb();
+  const item = (db.triageItems || []).find((candidate) => candidate.userId === workspaceUserId && normalizeCode(candidate.code) === code);
+  if (!item) return [];
+  return (db.triageVideos || [])
+    .filter((video) => video.userId === workspaceUserId && video.triageItemId === item.id)
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
+    .map((video) => videoMeta({ ...video, triageCode: item.code }));
+}
+
+export async function getTriageVideo(workspaceUserId, id) {
+  await ensureStore();
+  if (hasPostgres()) {
+    const result = await query("select id, triage_code, mime, size, created_at, data from triage_videos where user_id = $1 and id = $2 limit 1", [workspaceUserId, String(id || "")]);
+    if (!result.rows.length) throw notFound("Video nao encontrado.");
+    const row = result.rows[0];
+    return { ...videoMeta({ id: row.id, triageCode: row.triage_code, mime: row.mime, size: row.size, createdAt: row.created_at }), buffer: row.data };
+  }
+  const db = await readDb();
+  const video = (db.triageVideos || []).find((candidate) => candidate.userId === workspaceUserId && candidate.id === String(id || ""));
+  if (!video) throw notFound("Video nao encontrado.");
+  let buffer;
+  try {
+    buffer = await fs.readFile(videoPath(video));
+  } catch {
+    throw notFound("Video nao encontrado.");
+  }
+  return { ...videoMeta(video), buffer };
+}
+
+export async function deleteTriageVideo(workspaceUserId, id) {
+  await ensureStore();
+  if (hasPostgres()) {
+    const result = await query("delete from triage_videos where user_id = $1 and id = $2 returning id", [workspaceUserId, String(id || "")]);
+    if (!result.rows.length) throw notFound("Video nao encontrado.");
+    return { id: String(id) };
+  }
+  const db = await readDb();
+  const video = (db.triageVideos || []).find((candidate) => candidate.userId === workspaceUserId && candidate.id === String(id || ""));
+  if (!video) throw notFound("Video nao encontrado.");
+  db.triageVideos = db.triageVideos.filter((candidate) => candidate !== video);
+  await writeDb(db);
+  await removerArquivosVideo([video]);
+  return { id: video.id };
+}
+
+// Apaga videos com mais de N dias (padrao 60). now existe para teste. Devolve quantos apagou.
+export async function purgeOldTriageVideos({ days = DIAS_RETENCAO_VIDEO, now = Date.now() } = {}) {
+  await ensureStore();
+  if (hasPostgres()) {
+    const result = await query(TRIAGE_VIDEOS_PURGE_SQL, [days]);
+    return result.rowCount || 0;
+  }
+  const db = await readDb();
+  const limite = now - days * 86_400_000;
+  const velhos = (db.triageVideos || []).filter((video) => new Date(video.createdAt).getTime() < limite);
+  if (!velhos.length) return 0;
+  db.triageVideos = db.triageVideos.filter((video) => !velhos.includes(video));
+  await writeDb(db);
+  await removerArquivosVideo(velhos);
+  return velhos.length;
+}
+
 export async function lookupTriageItemByScan(userId, value) {
   await ensureStore();
   const scanToken = publicTokenFromScan(value);
@@ -2771,7 +2902,10 @@ export async function deleteTriageItem({ userId, code, requesterUserId = null, i
   const index = (db.triageItems || []).findIndex((candidate) => candidate.userId === userId && normalizeCode(candidate.code) === normalized);
   if (index < 0) throw notFound("Item de triagem nao encontrado.");
   const [item] = db.triageItems.splice(index, 1);
+  const videosDoItem = (db.triageVideos || []).filter((video) => video.triageItemId === item.id);
+  db.triageVideos = (db.triageVideos || []).filter((video) => video.triageItemId !== item.id);
   await writeDb(db);
+  await removerArquivosVideo(videosDoItem);
   return item;
 }
 
@@ -8372,6 +8506,11 @@ async function ensurePgStore() {
     on conflict (id) do nothing
   `);
   await query("delete from catalog_requests where status = 'rejected'");
+  try {
+    await query(TRIAGE_VIDEOS_SCHEMA_SQL);
+  } catch (error) {
+    console.error("Falha ao garantir a tabela triage_videos:", error.message);
+  }
   await backfillPgCatalogLotSuggestions();
 }
 
@@ -8393,6 +8532,11 @@ async function ensurePgLightweightColumns() {
     await query("create unique index if not exists triage_items_public_token_idx on triage_items (public_token) where public_token <> ''");
   } catch (error) {
     console.error("Falha ao garantir colunas de leilao em triage_items:", error.message);
+  }
+  try {
+    await query(TRIAGE_VIDEOS_SCHEMA_SQL);
+  } catch (error) {
+    console.error("Falha ao garantir a tabela triage_videos:", error.message);
   }
 }
 

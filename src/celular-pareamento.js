@@ -57,7 +57,7 @@ export function criarPareamentoCelular({ agora = Date.now } = {}) {
       limpar();
       const token = randomBytes(18).toString("base64url");
       const expiraEm = agora() + VALIDADE_MS;
-      tokens.set(token, { userId, workspaceUserId, criadoEm: agora(), expiraEm, fotos: [], laudoAberto: "", pcVistoEm: null, celularVistoEm: null });
+      tokens.set(token, { userId, workspaceUserId, criadoEm: agora(), expiraEm, fotos: [], laudoAberto: "", pcVistoEm: null, celularVistoEm: null, videosVersao: 0 });
       return { token, expiraEm };
     },
 
@@ -79,6 +79,28 @@ export function criarPareamentoCelular({ agora = Date.now } = {}) {
       if (dados.fotos.length >= MAX_FOTOS_PENDENTES) throw falha("Fotos demais aguardando o PC. Espere o PC receber.", 429);
       dados.fotos.push({ laudo: codigo, foto, enviadaEm: agora() });
       return { pendentes: dados.fotos.length };
+    },
+
+    // Video grava direto no banco (nao passa pela fila): aqui so se valida o token e o laudo aberto.
+    // Devolve o workspace do token; o celular nunca informa tenant.
+    validarVideo(token, laudo) {
+      limpar();
+      const dados = exigir(token);
+      const codigo = String(laudo || "").trim().toUpperCase();
+      if (!codigo) throw falha("Informe o laudo.", 400);
+      dados.celularVistoEm = agora();
+      if (!pcOnline(dados) || dados.laudoAberto !== codigo) throw falha(`O laudo ${codigo} nao esta aberto no PC.`, 409);
+      return { userId: dados.userId, workspaceUserId: dados.workspaceUserId, laudo: codigo };
+    },
+
+    // Sinal para o PC recarregar a lista de videos (sobe a cada video salvo).
+    videoSalvo(token) {
+      const dados = achar(token);
+      if (dados) dados.videosVersao += 1;
+    },
+
+    videosVersao(token) {
+      return achar(token)?.videosVersao || 0;
     },
 
     // Registra o poll do PC (e o laudo aberto) e devolve as fotos pendentes, removendo-as.
