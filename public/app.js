@@ -14991,6 +14991,7 @@ function triageDiagnosisPhotoFormMarkup(item) {
         <input name="diagnosisPhotoFile" type="file" accept="image/png,image/jpeg,image/webp" multiple />
       </label>
       ${celularConectarButtonMarkup()}
+      ${triageVideosMarkup(item)}
       <div class="triage-photo-preview ${item.diagnosisPhoto ? "" : "hidden"}" data-triage-photo-preview>
         ${triagePhotoPreviewMarkup(item.diagnosisPhoto)}
       </div>
@@ -15033,6 +15034,7 @@ function triageDiagnosisFormMarkup(item, { qrMode = false } = {}) {
         <input name="diagnosisPhotoFile" type="file" accept="image/png,image/jpeg,image/webp" multiple />
       </label>
       ${celularConectarButtonMarkup()}
+      ${triageVideosMarkup(item)}
       <p class="message" id="triageDetailMessage"></p>
       <div class="triage-photo-preview ${item.diagnosisPhoto ? "" : "hidden"}" data-triage-photo-preview>
         ${triagePhotoPreviewMarkup(item.diagnosisPhoto)}
@@ -15280,6 +15282,107 @@ function celularConectarButtonMarkup() {
   return `<button type="button" class="ghost celular-conectar-button" data-celular-conectar>${celularConectarLabel()}</button>`;
 }
 
+// Videos curtos do laudo (so uso interno, apagados apos 60 dias): salvos na hora pelo celular, direto no banco.
+function triageVideosMarkup(item) {
+  return `<div class="triage-videos hidden" data-triage-videos data-triage-code="${escapeHtml(item.code)}"></div>`;
+}
+
+function triageVideoSizeLabel(size) {
+  return `${(Number(size || 0) / 1048576).toFixed(1).replace(".", ",")} MB`;
+}
+
+function triageVideosListMarkup(videos) {
+  return `
+    <strong>🎥 Vídeos</strong>
+    <p class="muted">Salvos na hora (não esperam o Salvar), só para uso interno. Apagados automaticamente após 60 dias.</p>
+    ${videos.map((video, index) => `
+      <div class="triage-video-item" data-video-id="${escapeHtml(video.id)}">
+        <span>Vídeo ${index + 1} · ${triageVideoSizeLabel(video.size)} · ${new Date(video.createdAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}</span>
+        <button type="button" class="ghost" data-video-ver="${escapeHtml(video.id)}">▶ Ver</button>
+        <button type="button" class="ghost" data-video-remover="${escapeHtml(video.id)}">Remover</button>
+      </div>`).join("")}`;
+}
+
+async function loadTriageVideos(box) {
+  const code = normalizeCode(box?.dataset.triageCode);
+  if (!code) return;
+  try {
+    const result = await api(`/api/triagem/videos?laudo=${encodeURIComponent(code)}`);
+    if (!box.isConnected) return;
+    const videos = result.videos || [];
+    box.classList.toggle("hidden", !videos.length);
+    box.innerHTML = videos.length ? triageVideosListMarkup(videos) : "";
+  } catch {
+    // Lista de videos e opcional: erro nao atrapalha o laudo.
+  }
+}
+
+function hydrateTriageVideos() {
+  document.querySelectorAll("[data-triage-videos]:not([data-videos-loaded])").forEach((box) => {
+    box.dataset.videosLoaded = "1";
+    loadTriageVideos(box);
+  });
+}
+
+function reloadTriageVideos() {
+  document.querySelectorAll("#triageDetail [data-triage-videos]").forEach((box) => loadTriageVideos(box));
+}
+
+function closeTriageVideoModal() {
+  const modal = document.querySelector(".triage-video-modal");
+  if (!modal) return;
+  const player = modal.querySelector("video");
+  if (player?.src) URL.revokeObjectURL(player.src);
+  modal.remove();
+}
+
+async function openTriageVideo(id, button) {
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = "Carregando...";
+  try {
+    const response = await fetch(`/api/triagem/videos/${encodeURIComponent(id)}`, withSessionUser({}));
+    if (!response.ok) throw new Error("Não foi possível carregar o vídeo.");
+    const url = URL.createObjectURL(await response.blob());
+    closeTriageVideoModal();
+    const modal = document.createElement("div");
+    modal.className = "celular-modal triage-video-modal";
+    modal.innerHTML = `<div class="celular-modal-box" role="dialog" aria-modal="true">
+      <video controls autoplay playsinline style="max-width:100%;max-height:70vh"></video>
+      <button type="button" class="ghost" data-video-fechar>Fechar</button>
+    </div>`;
+    modal.querySelector("video").src = url;
+    modal.addEventListener("click", (event) => {
+      if (event.target === modal || event.target.closest("[data-video-fechar]")) closeTriageVideoModal();
+    });
+    document.body.appendChild(modal);
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
+  }
+}
+
+async function removeTriageVideo(id, box) {
+  if (!confirm("Remover este vídeo do laudo? Não dá para desfazer.")) return;
+  try {
+    await api(`/api/triagem/videos/${encodeURIComponent(id)}`, { method: "DELETE" });
+    await loadTriageVideos(box);
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
+document.addEventListener("click", (event) => {
+  const ver = event.target.closest("[data-video-ver]");
+  if (ver) { openTriageVideo(ver.dataset.videoVer, ver); return; }
+  const remover = event.target.closest("[data-video-remover]");
+  if (remover) removeTriageVideo(remover.dataset.videoRemover, remover.closest("[data-triage-videos]"));
+});
+
+new MutationObserver(hydrateTriageVideos).observe(document.documentElement, { childList: true, subtree: true });
+
 function refreshCelularButtons() {
   document.querySelectorAll("[data-celular-conectar]").forEach((button) => { button.textContent = celularConectarLabel(); });
 }
@@ -15369,6 +15472,15 @@ async function pollCelularFotos() {
       refreshCelularButtons();
     }
     for (const entry of result.fotos || []) receiveCelularFoto(entry);
+    if (result.videosVersao !== undefined && result.videosVersao !== pareamento.videosVersao) {
+      const primeira = pareamento.videosVersao === undefined;
+      pareamento.videosVersao = result.videosVersao;
+      if (!primeira) {
+        reloadTriageVideos();
+        const message = form.querySelector(".message");
+        if (message) message.textContent = "Vídeo do celular salvo no laudo.";
+      }
+    }
   } catch (error) {
     if (error.status === 404 || error.status === 403) clearCelularPareamento();
   } finally {

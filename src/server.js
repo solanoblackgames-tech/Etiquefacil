@@ -12,6 +12,8 @@ import bcrypt from "bcryptjs";
 import PDFDocument from "pdfkit";
 import XLSX from "xlsx";
 import { pareamentoCelular } from "./celular-pareamento.js";
+import { registrarRotasVideoLaudo } from "./triage-videos-rotas.js";
+import { DIAS_RETENCAO_VIDEO } from "./triage-videos.js";
 import { codigoDoScan, pareamentoAgrupamento, registrarRotasCelularAgrupamento } from "./celular-agrupamento.js";
 import { leitorCelular, registrarRotasCelularLeitor } from "./celular-leitor.js";
 import { createPublicLaudoHandlers, hostOfUrl, isPublicHost, isValidPublicBaseUrl, resolvePublicBaseUrl } from "./public-laudo.js";
@@ -238,6 +240,11 @@ import {
   getTvSalesManual,
   saveTvSalesManual,
   saveTvSalesCache,
+  addTriageVideo,
+  listTriageVideos,
+  getTriageVideo,
+  deleteTriageVideo,
+  purgeOldTriageVideos,
   getTvDashboardToken,
   rotateTvDashboardToken,
   findUserIdByTvDashboardToken
@@ -1066,10 +1073,20 @@ app.post("/api/celular/pareamento/:token/pc", requireAuth, (req, res) => {
     const userId = req.session.user.id;
     const { expiraEm } = pareamentoCelular.informarLaudoAberto(req.params.token, userId, req.body?.laudo);
     const fotos = pareamentoCelular.consumirFotos(req.params.token, userId);
-    res.json({ fotos, expiraEm, celularConectado: pareamentoCelular.celularConectado(req.params.token) });
+    res.json({ fotos, expiraEm, celularConectado: pareamentoCelular.celularConectado(req.params.token), videosVersao: pareamentoCelular.videosVersao(req.params.token) });
   } catch (error) {
     sendError(res, error);
   }
+});
+
+// Video curto do laudo (so uso interno, apagado apos 60 dias): celular envia so com o token, grava direto no banco.
+registrarRotasVideoLaudo(app, {
+  pareamento: pareamentoCelular,
+  store: { addTriageVideo, listTriageVideos, getTriageVideo, deleteTriageVideo },
+  requireAuth,
+  requireTriageAccess,
+  workspaceUserId,
+  sendError
 });
 
 app.get("/api/celular/:token/estado", (req, res) => {
@@ -5935,3 +5952,13 @@ app.listen(config.port, () => {
 });
 
 setInterval(processBlingSyncQueue, 60_000).unref();
+
+// Videos do laudo: apaga os com mais de 60 dias no boot (sem travar o start) e a cada 6 h.
+function limparVideosAntigos() {
+  purgeOldTriageVideos({ days: DIAS_RETENCAO_VIDEO }).then(
+    (apagados) => { if (apagados) console.log(`Videos de laudo antigos apagados: ${apagados}`); },
+    (error) => console.error("Falha ao apagar videos antigos do laudo:", error.message)
+  );
+}
+limparVideosAntigos();
+setInterval(limparVideosAntigos, 6 * 60 * 60_000).unref();

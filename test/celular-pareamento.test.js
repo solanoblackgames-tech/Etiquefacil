@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { criarPareamentoCelular, MAX_FOTOS_PENDENTES, VALIDADE_MS } from "../src/celular-pareamento.js";
+import { criarPareamentoCelular, MAX_FOTOS_PENDENTES, PC_ONLINE_MS, VALIDADE_MS } from "../src/celular-pareamento.js";
 
 const JPEG = "data:image/jpeg;base64,/9j/4AAQ";
 
@@ -143,4 +143,49 @@ test("validade renova com o PC usando e para no teto", async () => {
   while (t + 60_000 < 1_000_000 + mod.SESSAO_MAX_MS) { t += 60_000; p.informarLaudoAberto(token, "u1", "ABC"); }
   t = 1_000_000 + mod.SESSAO_MAX_MS + 1;
   assert.equal(p.resgatar(token), null, "nao passa do teto");
+});
+
+test("validarVideo: recusa token vencido, PC offline e laudo diferente; aceita e devolve o workspace do token", () => {
+  const ctx = criar();
+  const { p, token, relogio } = ctx;
+  assert.throws(() => p.validarVideo(token, "LA1"), /nao esta aberto/);
+  prontoParaFoto(ctx);
+  assert.throws(() => p.validarVideo(token, "LA2"), /LA2 nao esta aberto/);
+  assert.throws(() => p.validarVideo(token, ""), /Informe o laudo/);
+  assert.deepEqual(p.validarVideo(token, "la1"), { userId: "u1", workspaceUserId: "w1", laudo: "LA1" });
+  relogio.t += PC_ONLINE_MS + 1;
+  assert.throws(() => p.validarVideo(token, "LA1"), /nao esta aberto/);
+  prontoParaFoto(ctx);
+  relogio.t += VALIDADE_MS + 1;
+  assert.throws(() => p.validarVideo(token, "LA1"), /vencido/);
+  assert.throws(() => p.validarVideo("x", "LA1"), /vencido/);
+});
+
+test("videosVersao sobe a cada video salvo", () => {
+  const ctx = criar();
+  const { p, token } = ctx;
+  assert.equal(p.videosVersao(token), 0);
+  p.videoSalvo(token);
+  p.videoSalvo(token);
+  assert.equal(p.videosVersao(token), 2);
+  assert.equal(p.videosVersao("x"), 0);
+});
+
+test("pagina do celular grava video com MediaRecorder baixo e nao usa capture para video", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const html = await readFile(new URL("../public/celular.html", import.meta.url), "utf8");
+  assert.match(html, /videoBitsPerSecond: 500000/);
+  assert.match(html, /MAX_SEGUNDOS = 15/);
+  assert.match(html, /\/videos\?laudo=/);
+  assert.match(html, /Este celular nao grava video pelo navegador\./);
+  assert.equal(html.split("capture=").length, 2, "capture so no input da foto");
+});
+
+test("server liga as rotas de video e a limpeza de 60 dias", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const server = await readFile(new URL("../src/server.js", import.meta.url), "utf8");
+  assert.match(server, /registrarRotasVideoLaudo\(app,/);
+  assert.match(server, /purgeOldTriageVideos\(\{ days: DIAS_RETENCAO_VIDEO \}\)/);
+  assert.match(server, /setInterval\(limparVideosAntigos, 6 \* 60 \* 60_000\)\.unref\(\)/);
+  assert.ok(server.indexOf("registrarRotasVideoLaudo(app,") < server.indexOf('"/api/celular/:token/estado"'));
 });

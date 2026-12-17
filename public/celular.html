@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="noindex" />
-  <title>Foto do laudo</title>
+  <title>Foto e video do laudo</title>
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; font-family: system-ui, sans-serif; background: #f3f4f6; color: #111827; padding: 16px; }
@@ -21,16 +21,34 @@
     #msg.ok { color: #15803d; }
     ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
     li { display: flex; align-items: center; gap: 10px; background: #fff; border-radius: 10px; padding: 8px; border: 1px solid #e5e7eb; }
+    .botao.video { background: #7c3aed; padding: 18px 12px; font-size: 19px; border: 0; }
+    .botao.video.desativado { background: #9ca3af; }
+    .botao.verde { background: #16a34a; padding: 18px 12px; font-size: 20px; border: 0; }
+    .botao.cinza { background: #4b5563; padding: 14px 12px; font-size: 17px; border: 0; }
+    .botao.vermelho { background: #dc2626; padding: 18px 12px; font-size: 20px; border: 0; }
+    #gravador { display: none; gap: 10px; background: #fff; border: 1px solid #d1d5db; border-radius: 12px; padding: 10px; }
+    #gravador.aberto { display: grid; }
+    #gravador video { width: 100%; border-radius: 8px; background: #000; max-height: 60vh; }
+    #contador { text-align: center; font-size: 18px; font-weight: 700; }
     li img { width: 56px; height: 56px; object-fit: cover; border-radius: 6px; }
   </style>
 </head>
 <body>
   <main>
-    <h1>📱 Foto do laudo</h1>
+    <h1>📱 Foto e vídeo do laudo</h1>
     <div class="status" id="status">Conectando...</div>
     <label class="botao desativado" id="botao">📷 Tirar foto
       <input type="file" id="arquivo" accept="image/*" capture="environment" />
     </label>
+    <button type="button" class="botao video desativado" id="botaoVideo">🎥 Gravar vídeo (até 15 s)</button>
+    <div id="gravador">
+      <video id="previa" muted playsinline></video>
+      <div id="contador"></div>
+      <button type="button" class="botao verde" id="gravar">⏺ Começar</button>
+      <button type="button" class="botao verde" id="enviarVideo" style="display:none">Enviar</button>
+      <button type="button" class="botao cinza" id="regravar" style="display:none">Gravar de novo</button>
+      <button type="button" class="botao cinza" id="cancelarVideo">Cancelar</button>
+    </div>
     <div id="msg"></div>
     <ul id="lista"></ul>
   </main>
@@ -46,9 +64,25 @@
       var laudo = "";
       var vencido = false;
       var enviando = false;
+      var botaoVideo = document.getElementById("botaoVideo");
+      var gravadorEl = document.getElementById("gravador");
+      var previa = document.getElementById("previa");
+      var contador = document.getElementById("contador");
+      var btnGravar = document.getElementById("gravar");
+      var btnEnviarVideo = document.getElementById("enviarVideo");
+      var btnRegravar = document.getElementById("regravar");
+      var btnCancelarVideo = document.getElementById("cancelarVideo");
+      var gravadorAberto = false;
+      var MAX_SEGUNDOS = 15;
+      var MAX_BYTES = 5 * 1024 * 1024;
+      var MIMES = ["video/mp4;codecs=avc1", "video/mp4", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
+      var stream = null, recorder = null, pedacos = [], timer = null, mimeGravado = "", blobVideo = null, urlVideo = "", alvoVideo = "", gravando = false;
 
       function mostrar(texto, classe) { msg.textContent = texto; msg.className = classe || ""; }
-      function atualizarBotao() { botao.classList.toggle("desativado", !laudo || vencido || enviando); }
+      function atualizarBotao() {
+        botao.classList.toggle("desativado", !laudo || vencido || enviando);
+        botaoVideo.classList.toggle("desativado", !laudo || vencido || enviando || gravadorAberto);
+      }
 
       function poll() {
         if (vencido) return;
@@ -104,6 +138,116 @@
           var t = document.createElement("span"); t.textContent = "Laudo " + alvo + " ✓";
           li.appendChild(im); li.appendChild(t); lista.insertBefore(li, lista.firstChild);
         }).catch(function (e) { mostrar(e.message || "Erro ao enviar.", "erro"); })
+          .then(function () { enviando = false; atualizarBotao(); });
+      });
+
+      function escolherMime() {
+        if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return "";
+        for (var i = 0; i < MIMES.length; i++) { if (MediaRecorder.isTypeSupported(MIMES[i])) return MIMES[i]; }
+        return "";
+      }
+      function pararCamera() {
+        if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
+        previa.srcObject = null;
+      }
+      function limparRevisao() {
+        if (urlVideo) { URL.revokeObjectURL(urlVideo); urlVideo = ""; }
+        blobVideo = null;
+        previa.removeAttribute("src");
+        previa.controls = false; previa.muted = true;
+      }
+      function fecharGravador() {
+        clearInterval(timer); timer = null;
+        if (recorder && recorder.state !== "inactive") { recorder.onstop = null; try { recorder.stop(); } catch (e) {} }
+        recorder = null; gravando = false;
+        pararCamera(); limparRevisao();
+        gravadorEl.classList.remove("aberto"); gravadorAberto = false;
+        atualizarBotao();
+      }
+      function modoGravar() {
+        btnGravar.style.display = ""; btnGravar.textContent = "⏺ Começar"; btnGravar.className = "botao verde";
+        btnEnviarVideo.style.display = "none"; btnRegravar.style.display = "none"; btnCancelarVideo.style.display = "";
+        contador.textContent = "Até " + MAX_SEGUNDOS + " s";
+      }
+      function abrirCamera() {
+        limparRevisao();
+        return navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "environment", width: { ideal: 854 }, height: { ideal: 480 }, frameRate: { ideal: 24, max: 30 } },
+          audio: false
+        }).then(function (s) {
+          stream = s; previa.srcObject = s; previa.muted = true; previa.controls = false;
+          return previa.play().catch(function () {});
+        }).then(modoGravar);
+      }
+
+      botaoVideo.addEventListener("click", function () {
+        if (!laudo || vencido || enviando || gravadorAberto) return;
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !escolherMime()) { mostrar("Este celular nao grava video pelo navegador.", "erro"); return; }
+        gravadorAberto = true; gravadorEl.classList.add("aberto"); atualizarBotao(); mostrar("", "");
+        alvoVideo = laudo;
+        abrirCamera().catch(function (e) { fecharGravador(); mostrar("Nao foi possivel abrir a camera" + (e && e.name === "NotAllowedError" ? " (permissao negada)." : "."), "erro"); });
+      });
+
+      function terminarGravacao() {
+        clearInterval(timer); timer = null; gravando = false;
+        if (recorder && recorder.state !== "inactive") recorder.stop();
+      }
+
+      btnGravar.addEventListener("click", function () {
+        if (gravando) { terminarGravacao(); return; }
+        var mime = escolherMime();
+        if (!stream || !mime) return;
+        alvoVideo = laudo || alvoVideo;
+        pedacos = []; mimeGravado = mime;
+        try { recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 500000 }); }
+        catch (e) { mostrar("Este celular nao grava video pelo navegador.", "erro"); fecharGravador(); return; }
+        recorder.ondataavailable = function (ev) { if (ev.data && ev.data.size) pedacos.push(ev.data); };
+        recorder.onstop = function () {
+          pararCamera();
+          blobVideo = new Blob(pedacos, { type: mimeGravado.split(";")[0] });
+          urlVideo = URL.createObjectURL(blobVideo);
+          previa.srcObject = null; previa.src = urlVideo; previa.muted = false; previa.controls = true;
+          btnGravar.style.display = "none"; btnEnviarVideo.style.display = ""; btnRegravar.style.display = "";
+          contador.textContent = "Video de " + (blobVideo.size / 1048576).toFixed(1).replace(".", ",") + " MB";
+          if (blobVideo.size > MAX_BYTES) mostrar("Video grande demais (acima de 5 MB). Grave de novo, mais curto.", "erro");
+        };
+        var restante = MAX_SEGUNDOS;
+        gravando = true;
+        btnGravar.textContent = "⏹ Parar"; btnGravar.className = "botao vermelho"; btnCancelarVideo.style.display = "none";
+        contador.textContent = "Gravando... " + restante + " s";
+        recorder.start(1000);
+        timer = setInterval(function () {
+          restante -= 1;
+          if (restante <= 0) { terminarGravacao(); return; }
+          contador.textContent = "Gravando... " + restante + " s";
+        }, 1000);
+      });
+
+      btnRegravar.addEventListener("click", function () {
+        mostrar("", "");
+        abrirCamera().catch(function () { fecharGravador(); mostrar("Nao foi possivel abrir a camera.", "erro"); });
+      });
+      btnCancelarVideo.addEventListener("click", function () { fecharGravador(); });
+
+      btnEnviarVideo.addEventListener("click", function () {
+        if (!blobVideo || enviando) return;
+        if (blobVideo.size > MAX_BYTES) { mostrar("Video grande demais (acima de 5 MB). Grave de novo, mais curto.", "erro"); return; }
+        var alvo = alvoVideo, blob = blobVideo, tipoBase = (blob.type || mimeGravado).split(";")[0];
+        enviando = true; atualizarBotao(); btnEnviarVideo.style.display = "none"; mostrar("Enviando video...", "");
+        fetch(base + "/videos?laudo=" + encodeURIComponent(alvo), { method: "POST", headers: { "Content-Type": tipoBase }, body: blob })
+          .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) {
+            if (!r.ok) throw new Error(d.error || "Nao foi possivel enviar o video.");
+            return d;
+          }); })
+          .then(function () {
+            mostrar("Video enviado para o laudo " + alvo + " ✓", "ok");
+            var li = document.createElement("li");
+            var t = document.createElement("span");
+            t.textContent = "🎥 Laudo " + alvo + " ✓ (" + (blob.size / 1048576).toFixed(1).replace(".", ",") + " MB)";
+            li.appendChild(t); lista.insertBefore(li, lista.firstChild);
+            fecharGravador();
+          })
+          .catch(function (e) { mostrar(e.message || "Erro ao enviar o video.", "erro"); btnEnviarVideo.style.display = ""; })
           .then(function () { enviando = false; atualizarBotao(); });
       });
 
