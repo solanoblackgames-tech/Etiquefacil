@@ -2793,7 +2793,10 @@ export async function lookupTriageProduct(userId, code) {
           (
             upper(trim(p.sku)) = upper(trim($2))
             or regexp_replace(upper(trim(p.sku)), '[^0-9A-Z .$/+%-]', '-', 'g') = upper(trim($2))
-          ) as sku_exato
+          ) as sku_exato,
+          -- Pecas conferidas que ainda nao ganharam laudo: separa lotes com o mesmo codigo ML.
+          coalesce((select sum(r.qtd_conferida) from rz_items r where r.product_id = p.id), 0)
+            - (select count(*) from triage_items t where t.user_id = $1 and upper(trim(t.sku)) = upper(trim(p.sku))) as triagem_pendente
         from products p
         join lots l on l.id = p.lot_id
         where l.user_id = $1
@@ -2811,15 +2814,32 @@ export async function lookupTriageProduct(userId, code) {
     return resolveTriageMatches(
       productResult.rows.map((row) => ({
         exact: Boolean(row.sku_exato),
+        createdAt: row.created_at,
+        checked: Number(row.triagem_conferido || 0),
+        triaged: Number(row.triagem_triado || 0),
         lookup: triageLookupFromProduct(productFromRow(row), row)
       }))
     );
   }
 
   const db = await readDb();
+  const checkedByProduct = new Map();
+  for (const item of db.rzItems || []) {
+    if (!item.productId) continue;
+    checkedByProduct.set(item.productId, Number(checkedByProduct.get(item.productId) || 0) + Number(item.qtdConferida || 0));
+  }
+  const triagedBySku = new Map();
+  for (const item of db.triageItems || []) {
+    if (item.userId !== userId) continue;
+    const sku = normalizeCode(item.sku);
+    triagedBySku.set(sku, Number(triagedBySku.get(sku) || 0) + 1);
+  }
   return resolveTriageMatches(
     findTransferProducts(db, userId, normalized).map((product) => ({
       exact: normalizeCode(product.sku) === normalized || normalizeCode(code39BarcodeValue(product.sku)) === normalized,
+      createdAt: product.createdAt,
+      checked: Number(checkedByProduct.get(product.id) || 0),
+      triaged: Number(triagedBySku.get(normalizeCode(product.sku)) || 0),
       lookup: triageLookupFromProduct(product, { lot__nome_arquivo: product.sourceLotName || "" })
     }))
   );
@@ -2895,24 +2915,40 @@ export function isSameTriageModel(descA, descB) {
   return !triageModelsConflict(descA, descB);
 }
 
-// entries: [{ exact, lookup }] do mais novo para o mais antigo.
+const TRIAGE_PENDING_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+// Mesmo modelo em varios lotes: fica o mais novo. Excecao: o mais novo ainda nao comecou
+// (0 conferido e 0 triado nesse SKU) e outro lote que chegou junto (ate 30 dias antes) tem peca
+// conferida sem laudo; ai o laudo vai para esse lote. Ex.: 1559 LOTE e 1543 LOTE com o mesmo codigo ML.
+function pickTriageGroupMember(members) {
+  const newest = members[0];
+  if (!(Number(newest.checked) === 0 && Number(newest.triaged) === 0)) return newest.lookup;
+  const newestTime = new Date(newest.createdAt).getTime();
+  if (!Number.isFinite(newestTime)) return newest.lookup;
+  const pending = members.find((member) => Number(member.checked) - Number(member.triaged) > 0
+    && newestTime - new Date(member.createdAt).getTime() <= TRIAGE_PENDING_WINDOW_MS);
+  return (pending || newest).lookup;
+}
+
+// entries: [{ exact, lookup, createdAt?, checked?, triaged? }] do mais novo para o mais antigo.
 export function resolveTriageMatches(entries = []) {
   if (!entries.length) return null;
   const exact = entries.find((entry) => entry.exact);
   if (exact) return exact.lookup;
-  let rows = entries.map((entry) => entry.lookup);
-  const described = rows.filter((row) => String(row.descricao || "").trim());
+  let rows = entries;
+  const described = rows.filter((entry) => String(entry.lookup?.descricao || "").trim());
   if (described.length) rows = described;
   const groups = [];
   for (const row of rows) {
+    const descricao = row.lookup.descricao;
     // Uma descricao sem codigo de modelo nao pode servir de ponte entre dois modelos com codigos diferentes.
-    const group = groups.find((members) => members.some((member) => isSameTriageModel(member.descricao, row.descricao))
-      && !members.some((member) => triageModelsConflict(member.descricao, row.descricao)));
+    const group = groups.find((members) => members.some((member) => isSameTriageModel(member.lookup.descricao, descricao))
+      && !members.some((member) => triageModelsConflict(member.lookup.descricao, descricao)));
     if (group) group.push(row);
     else groups.push([row]);
   }
-  if (groups.length <= 1) return rows[0];
-  return { ambiguous: true, candidates: groups.map((members) => members[0]) };
+  if (groups.length <= 1) return pickTriageGroupMember(rows);
+  return { ambiguous: true, candidates: groups.map(pickTriageGroupMember) };
 }
 
 export async function updateOperatorPasswordForOwner(ownerUserId, operatorUserId, password) {
