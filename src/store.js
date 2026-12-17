@@ -2825,28 +2825,74 @@ export async function lookupTriageProduct(userId, code) {
   );
 }
 
-const TRIAGE_MODEL_STOP = /^(hdr\d+\w*|\d+hz|wifi\d*|usb\d*\w*|hdmi\d*\w*|ddr\d+|\d+gb|\d+tb|\d+w|\d+v|\d+mah|\d+mp|\d+pol\w*|\d+k|ger\d+|\d{4})$/;
+const TRIAGE_MODEL_STOP = /^(hdr\d+\w*|\d+hz|wifi\d*|usb\d*\w*|hdmi\d*\w*|ddr\d+|\d+gb|\d+tb|\d+w|\d+v|\d+mah|\d+mp|\d+ms|\d+ml|\d+l|\d+kg|\d+g|\d+cm|\d+mm|\d+x\d+\w*|\d{2,3}(ips|va|tn|hd|fhd|uhd|qhd|wqhd|led|qled|oled)|\d+pol\w*|\d+k|ger\d+|\d{4})$/;
+
+// Marcas (o mesmo fabricante conta como uma), tipos e tamanhos em polegadas para reconhecer o mesmo
+// produto escrito de jeitos diferentes, ex.: "Monitor LG UltraGear 24 IPS" e "Monitor LG 24GS60F UltraGear".
+const TRIAGE_MODEL_BRANDS = {
+  tcl: "tcl", semp: "tcl", lg: "lg", samsung: "samsung", philco: "britania", britania: "britania", aoc: "tpv", philips: "tpv",
+  aiwa: "aiwa", multilaser: "multilaser", sony: "sony", playstation: "sony", hisense: "hisense", toshiba: "toshiba",
+  panasonic: "panasonic", motorola: "motorola", xiaomi: "xiaomi", redmi: "xiaomi", apple: "apple", iphone: "apple",
+  jbl: "jbl", positivo: "positivo", lenovo: "lenovo", dell: "dell", acer: "acer", asus: "asus", nintendo: "nintendo"
+};
+const TRIAGE_MODEL_KINDS = ["tv", "monitor"];
+const TRIAGE_MODEL_SIZE = /^(19|20|22|24|27|28|29|32|34|39|40|42|43|48|49|50|55|58|60|63|65|70|75|77|80|83|85|86|98|100)$/;
 
 function triageModelNorm(text) {
-  return String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  return String(text || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
-function triageModelTokens(normalized) {
-  return new Set(normalized.split(" ").filter((word) => word.length >= 4 && /[a-z]/.test(word) && /\d/.test(word) && !TRIAGE_MODEL_STOP.test(word)));
+function triageModelTokens(normalized, minLength = 4) {
+  return new Set(normalized.split(" ").filter((word) => word.length >= minLength && /[a-z]/.test(word) && /\d/.test(word) && !TRIAGE_MODEL_STOP.test(word)));
+}
+
+function triageModelTokensMatch(tokensA, tokensB) {
+  for (const a of tokensA) {
+    for (const b of tokensB) {
+      if (a === b) return true;
+      // "h5000f" dentro de "ls32h5000fgxzd": mesmo codigo de modelo com prefixo/sufixo do fabricante.
+      const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+      if (short.length >= 5 && long.includes(short)) return true;
+    }
+  }
+  return false;
+}
+
+function triageModelFamily(words) {
+  const brand = words.map((word) => TRIAGE_MODEL_BRANDS[word]).find(Boolean) || "";
+  const kind = TRIAGE_MODEL_KINDS.find((item) => words.includes(item)) || "";
+  // Tamanho solto ("24") ou no comeco do codigo do modelo ("24gs60f", "55p8k").
+  const size = words.find((word) => TRIAGE_MODEL_SIZE.test(word))
+    || words.map((word) => (/^(\d{2,3})[a-z]/.exec(word) || [])[1]).find((digits) => digits && TRIAGE_MODEL_SIZE.test(digits))
+    || "";
+  return brand && kind && size ? `${brand}|${kind}|${size}` : "";
+}
+
+// As duas descricoes trazem codigo de modelo e os codigos nao batem: modelos diferentes.
+export function triageModelsConflict(descA, descB) {
+  const a = triageModelTokens(triageModelNorm(descA), 3);
+  const b = triageModelTokens(triageModelNorm(descB), 3);
+  return Boolean(a.size && b.size && !triageModelTokensMatch(a, b));
 }
 
 export function isSameTriageModel(descA, descB) {
   const a = triageModelNorm(descA);
   const b = triageModelNorm(descB);
   if (a === b) return true;
-  const tokensA = triageModelTokens(a);
-  for (const token of triageModelTokens(b)) if (tokensA.has(token)) return true;
-  const wordsA = new Set(a.split(" ").filter(Boolean));
-  const wordsB = new Set(b.split(" ").filter(Boolean));
+  if (triageModelTokensMatch(triageModelTokens(a), triageModelTokens(b))) return true;
+  const listA = a.split(" ").filter(Boolean);
+  const listB = b.split(" ").filter(Boolean);
+  const wordsA = new Set(listA);
+  const wordsB = new Set(listB);
   let common = 0;
   for (const word of wordsA) if (wordsB.has(word)) common += 1;
   const union = wordsA.size + wordsB.size - common;
-  return union > 0 && common / union >= 0.8;
+  if (union > 0 && common / union >= 0.8) return true;
+  // Mesma marca, tipo (TV/monitor) e tamanho e o mesmo modelo, a menos que as duas descricoes tragam
+  // codigos de modelo diferentes (ex.: TCL 55 "p8k" x "t6c" continuam modelos diferentes).
+  const family = triageModelFamily(listA);
+  if (!family || family !== triageModelFamily(listB)) return false;
+  return !triageModelsConflict(descA, descB);
 }
 
 // entries: [{ exact, lookup }] do mais novo para o mais antigo.
@@ -2859,7 +2905,9 @@ export function resolveTriageMatches(entries = []) {
   if (described.length) rows = described;
   const groups = [];
   for (const row of rows) {
-    const group = groups.find((members) => members.some((member) => isSameTriageModel(member.descricao, row.descricao)));
+    // Uma descricao sem codigo de modelo nao pode servir de ponte entre dois modelos com codigos diferentes.
+    const group = groups.find((members) => members.some((member) => isSameTriageModel(member.descricao, row.descricao))
+      && !members.some((member) => triageModelsConflict(member.descricao, row.descricao)));
     if (group) group.push(row);
     else groups.push([row]);
   }
