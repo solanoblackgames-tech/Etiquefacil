@@ -74,3 +74,13 @@ test("TV: lote mais novo ja em uso (mais triado que conferido) continua com o la
   ]);
   assert.equal(result.sku, "61E62L0048");
 });
+
+test("a consulta da triagem devolve as colunas que o codigo le (conferido e triado)", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(path.join(process.cwd(), "src", "store.js"), "utf8");
+  const start = source.indexOf("export async function lookupTriageProduct");
+  const body = source.slice(start, source.indexOf("export function resolveTriageMatches"));
+  const used = [...body.matchAll(/row\.(triagem_[a-z_]+)/g)].map((match) => match[1]);
+  assert.ok(used.length >= 2);
+  for (const column of used) assert.match(body, new RegExp(`as ${column}\\b`), `coluna ${column} nao existe na consulta`);
+});
