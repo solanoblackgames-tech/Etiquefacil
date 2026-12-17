@@ -2794,9 +2794,9 @@ export async function lookupTriageProduct(userId, code) {
             upper(trim(p.sku)) = upper(trim($2))
             or regexp_replace(upper(trim(p.sku)), '[^0-9A-Z .$/+%-]', '-', 'g') = upper(trim($2))
           ) as sku_exato,
-          -- Pecas conferidas que ainda nao ganharam laudo: separa lotes com o mesmo codigo ML.
-          coalesce((select sum(r.qtd_conferida) from rz_items r where r.product_id = p.id), 0)
-            - (select count(*) from triage_items t where t.user_id = $1 and upper(trim(t.sku)) = upper(trim(p.sku))) as triagem_pendente
+          -- Conferido e ja triado por SKU: separa lotes com o mesmo codigo ML (ver resolveTriageMatches).
+          coalesce((select sum(r.qtd_conferida) from rz_items r where r.product_id = p.id), 0) as triagem_conferido,
+          (select count(*) from triage_items t where t.user_id = $1 and upper(trim(t.sku)) = upper(trim(p.sku))) as triagem_triado
         from products p
         join lots l on l.id = p.lot_id
         where l.user_id = $1
