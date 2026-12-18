@@ -2044,10 +2044,13 @@ async function removerArquivosVideo(videos) {
   }
 }
 
-export async function addTriageVideo(workspaceUserId, { triageCode, mime, buffer, createdBy = null } = {}) {
+// id: o celular manda o seu (reenvio nao duplica). substituirId: regravar troca aquele video do mesmo laudo
+// (nao conta no limite e so e apagado depois que o novo foi gravado).
+export async function addTriageVideo(workspaceUserId, { triageCode, mime, buffer, createdBy = null, id: idEnviado = "", substituirId = "" } = {}) {
   await ensureStore();
   const code = normalizeCode(triageCode);
-  const id = randomUUID();
+  const id = String(idEnviado || "") || randomUUID();
+  const substituir = String(substituirId || "");
   const size = buffer.length;
   if (hasPostgres()) {
     const found = await query("select id, code from triage_items where user_id = $1 and upper(code) = upper($2) limit 1", [workspaceUserId, code]);
@@ -2055,11 +2058,12 @@ export async function addTriageVideo(workspaceUserId, { triageCode, mime, buffer
     const inserted = await query(
       `insert into triage_videos (id, user_id, triage_item_id, triage_code, mime, size, data, created_by)
        select $1::text, $2::text, $3::text, $4::text, $5::text, $6::int, $7::bytea, $8::text
-       where (select count(*) from triage_videos where user_id = $2::text and triage_item_id = $3::text) < $9::int
+       where (select count(*) from triage_videos where user_id = $2::text and triage_item_id = $3::text and id <> $10::text) < $9::int
        returning id, triage_code, mime, size, created_at`,
-      [id, workspaceUserId, found.rows[0].id, found.rows[0].code, mime, size, buffer, createdBy, MAX_VIDEOS_POR_LAUDO]
+      [id, workspaceUserId, found.rows[0].id, found.rows[0].code, mime, size, buffer, createdBy, MAX_VIDEOS_POR_LAUDO, substituir]
     );
     if (!inserted.rows.length) throw limiteVideos();
+    if (substituir) await query("delete from triage_videos where user_id = $1 and triage_item_id = $2 and id = $3", [workspaceUserId, found.rows[0].id, substituir]);
     const row = inserted.rows[0];
     return videoMeta({ id: row.id, triageCode: row.triage_code, mime: row.mime, size: row.size, createdAt: row.created_at });
   }
@@ -2068,12 +2072,15 @@ export async function addTriageVideo(workspaceUserId, { triageCode, mime, buffer
   const item = (db.triageItems || []).find((candidate) => candidate.userId === workspaceUserId && normalizeCode(candidate.code) === code);
   if (!item) throw laudoNaoEncontrado(code);
   db.triageVideos = db.triageVideos || [];
-  if (db.triageVideos.filter((video) => video.userId === workspaceUserId && video.triageItemId === item.id).length >= MAX_VIDEOS_POR_LAUDO) throw limiteVideos();
+  if (db.triageVideos.filter((video) => video.userId === workspaceUserId && video.triageItemId === item.id && video.id !== substituir).length >= MAX_VIDEOS_POR_LAUDO) throw limiteVideos();
   const video = { id, userId: workspaceUserId, triageItemId: item.id, triageCode: item.code, mime, size, createdBy, createdAt: new Date().toISOString() };
   await fs.mkdir(VIDEOS_DIR, { recursive: true });
   await fs.writeFile(videoPath(video), buffer);
   db.triageVideos.push(video);
+  const substituidos = substituir ? db.triageVideos.filter((candidate) => candidate.id === substituir && candidate.userId === workspaceUserId && candidate.triageItemId === item.id) : [];
+  db.triageVideos = db.triageVideos.filter((candidate) => !substituidos.includes(candidate));
   await writeDb(db);
+  await removerArquivosVideo(substituidos);
   return videoMeta(video);
 }
 
