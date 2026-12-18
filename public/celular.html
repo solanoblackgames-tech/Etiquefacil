@@ -40,7 +40,7 @@
     <label class="botao desativado" id="botao">📷 Tirar foto
       <input type="file" id="arquivo" accept="image/*" capture="environment" />
     </label>
-    <button type="button" class="botao video desativado" id="botaoVideo">🎥 Gravar vídeo (até 15 s)</button>
+    <button type="button" class="botao video desativado" id="botaoVideo">🎥 Gravar vídeo (até 25 s)</button>
     <div id="gravador">
       <video id="previa" muted playsinline></video>
       <div id="contador"></div>
@@ -73,8 +73,8 @@
       var btnRegravar = document.getElementById("regravar");
       var btnCancelarVideo = document.getElementById("cancelarVideo");
       var gravadorAberto = false;
-      var MAX_SEGUNDOS = 15;
-      var MAX_BYTES = 5 * 1024 * 1024;
+      var MAX_SEGUNDOS = 25;
+      var MAX_BYTES = 8 * 1024 * 1024;
       var MIMES = ["video/mp4;codecs=avc1", "video/mp4", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
       var stream = null, recorder = null, pedacos = [], timer = null, mimeGravado = "", blobVideo = null, urlVideo = "", alvoVideo = "", gravando = false;
 
@@ -209,7 +209,7 @@
           previa.srcObject = null; previa.src = urlVideo; previa.muted = false; previa.controls = true;
           btnGravar.style.display = "none"; btnEnviarVideo.style.display = ""; btnRegravar.style.display = "";
           contador.textContent = "Video de " + (blobVideo.size / 1048576).toFixed(1).replace(".", ",") + " MB";
-          if (blobVideo.size > MAX_BYTES) mostrar("Video grande demais (acima de 5 MB). Grave de novo, mais curto.", "erro");
+          if (blobVideo.size > MAX_BYTES) mostrar("Video grande demais (acima de 8 MB). Grave de novo, mais curto.", "erro");
         };
         var restante = MAX_SEGUNDOS;
         gravando = true;
@@ -231,7 +231,7 @@
 
       btnEnviarVideo.addEventListener("click", function () {
         if (!blobVideo || enviando) return;
-        if (blobVideo.size > MAX_BYTES) { mostrar("Video grande demais (acima de 5 MB). Grave de novo, mais curto.", "erro"); return; }
+        if (blobVideo.size > MAX_BYTES) { mostrar("Video grande demais (acima de 8 MB). Grave de novo, mais curto.", "erro"); return; }
         var alvo = alvoVideo, blob = blobVideo, tipoBase = (blob.type || mimeGravado).split(";")[0];
         enviando = true; atualizarBotao(); btnEnviarVideo.style.display = "none"; mostrar("Enviando video...", "");
         fetch(base + "/videos?laudo=" + encodeURIComponent(alvo), { method: "POST", headers: { "Content-Type": tipoBase }, body: blob })

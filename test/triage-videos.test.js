@@ -193,7 +193,7 @@ test("rota de upload: grava no workspace do token, sobe a versao e o PC lista/ba
   });
 });
 
-test("rota de upload: tipo invalido 400, acima de 5 MB 413, vazio 400", async () => {
+test("rota de upload: tipo invalido 400, acima de 8 MB 413, vazio 400", async () => {
   await comRotas(async ({ store, pareamento, url }) => {
     const laudo = await novoLaudo(store);
     const token = parear(pareamento, laudo.code);
