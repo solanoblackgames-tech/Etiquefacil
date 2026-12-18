@@ -31,6 +31,8 @@
     #gravador video { width: 100%; border-radius: 8px; background: #000; max-height: 60vh; }
     #contador { text-align: center; font-size: 18px; font-weight: 700; }
     li img { width: 56px; height: 56px; object-fit: cover; border-radius: 6px; }
+    li span { flex: 1 1 auto; }
+    li button { padding: 10px 12px; font-size: 15px; font-weight: 700; border-radius: 10px; border: 0; background: #e0e7ff; color: #3730a3; }
   </style>
 </head>
 <body>
@@ -77,6 +79,36 @@
       var MAX_BYTES = 8 * 1024 * 1024;
       var MIMES = ["video/mp4;codecs=avc1", "video/mp4", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
       var stream = null, recorder = null, pedacos = [], timer = null, mimeGravado = "", blobVideo = null, urlVideo = "", alvoVideo = "", gravando = false;
+      var idVideo = "", substituirId = "";
+      var TENTATIVAS = 4;
+
+      function novoId() {
+        try { if (window.crypto && crypto.randomUUID) return crypto.randomUUID(); } catch (e) {}
+        return "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      }
+      function mb(bytes) { return (bytes / 1048576).toFixed(1).replace(".", ","); }
+
+      // Sinal fraco derruba o envio no meio ("Failed to fetch"): tenta de novo sozinho, com o mesmo id
+      // (o servidor nao duplica se a primeira tentativa tiver chegado).
+      function enviarComTentativas(fazer, rotulo) {
+        var tentativa = 1;
+        function vai() {
+          return fazer().then(function (r) {
+            return r.json().catch(function () { return {}; }).then(function (d) {
+              if (r.ok) return d;
+              if ((r.status === 502 || r.status === 503 || r.status === 504) && tentativa < TENTATIVAS) throw { rede: true };
+              var e = new Error(d.error || "Nao foi possivel enviar."); e.final = true; throw e;
+            });
+          }).catch(function (e) {
+            if (e && e.final) throw e;
+            if (tentativa >= TENTATIVAS) throw new Error("Sem sinal para enviar " + rotulo + ". Chegue perto do Wi-Fi e tente de novo.");
+            tentativa += 1;
+            mostrar("Sinal fraco. Tentando enviar " + rotulo + " de novo (" + tentativa + " de " + TENTATIVAS + ")...", "");
+            return new Promise(function (ok) { setTimeout(ok, 2000 * (tentativa - 1)); }).then(vai);
+          });
+        }
+        return vai();
+      }
 
       function mostrar(texto, classe) { msg.textContent = texto; msg.className = classe || ""; }
       function atualizarBotao() {
@@ -125,12 +157,12 @@
         if (!file || !laudo || enviando) return;
         var alvo = laudo;
         enviando = true; atualizarBotao(); mostrar("Enviando...", "");
+        var idFoto = novoId();
         comprimir(file).then(function (foto) {
-          return fetch(base + "/fotos", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ laudo: alvo, foto: foto }) })
-            .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) {
-              if (!r.ok) throw new Error(d.error || "Nao foi possivel enviar.");
-              return foto;
-            }); });
+          var corpo = JSON.stringify({ laudo: alvo, foto: foto, id: idFoto });
+          return enviarComTentativas(function () {
+            return fetch(base + "/fotos", { method: "POST", headers: { "Content-Type": "application/json" }, body: corpo });
+          }, "a foto").then(function () { return foto; });
         }).then(function (foto) {
           mostrar("Foto enviada para o laudo " + alvo + " ✓", "ok");
           var li = document.createElement("li");
@@ -161,7 +193,7 @@
         if (recorder && recorder.state !== "inactive") { recorder.onstop = null; try { recorder.stop(); } catch (e) {} }
         recorder = null; gravando = false;
         pararCamera(); limparRevisao();
-        gravadorEl.classList.remove("aberto"); gravadorAberto = false;
+        gravadorEl.classList.remove("aberto"); gravadorAberto = false; substituirId = "";
         atualizarBotao();
       }
       function modoGravar() {
@@ -180,12 +212,27 @@
         }).then(modoGravar);
       }
 
-      botaoVideo.addEventListener("click", function () {
-        if (!laudo || vencido || enviando || gravadorAberto) return;
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !escolherMime()) { mostrar("Este celular nao grava video pelo navegador.", "erro"); return; }
-        gravadorAberto = true; gravadorEl.classList.add("aberto"); atualizarBotao(); mostrar("", "");
+      function abrirGravador(aviso) {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !escolherMime()) { mostrar("Este celular nao grava video pelo navegador.", "erro"); return false; }
+        gravadorAberto = true; gravadorEl.classList.add("aberto"); atualizarBotao(); mostrar(aviso || "", "");
         alvoVideo = laudo;
         abrirCamera().catch(function (e) { fecharGravador(); mostrar("Nao foi possivel abrir a camera" + (e && e.name === "NotAllowedError" ? " (permissao negada)." : "."), "erro"); });
+        return true;
+      }
+
+      botaoVideo.addEventListener("click", function () {
+        if (!laudo || vencido || enviando || gravadorAberto) return;
+        substituirId = "";
+        abrirGravador("");
+      });
+
+      // Regravar um video ja enviado por este celular: o antigo so sai quando o novo chegar.
+      lista.addEventListener("click", function (ev) {
+        var b = ev.target.closest ? ev.target.closest("[data-regravar]") : null;
+        if (!b || vencido || enviando || gravadorAberto) return;
+        var li = b.closest("li");
+        if (li.dataset.laudo !== laudo) { mostrar("Para regravar, abra o laudo " + li.dataset.laudo + " no PC.", "erro"); return; }
+        if (abrirGravador("Regravando. O video antigo so sai quando o novo for enviado.")) substituirId = li.dataset.videoId;
       });
 
       function terminarGravacao() {
@@ -205,6 +252,7 @@
         recorder.onstop = function () {
           pararCamera();
           blobVideo = new Blob(pedacos, { type: mimeGravado.split(";")[0] });
+          idVideo = novoId();
           urlVideo = URL.createObjectURL(blobVideo);
           previa.srcObject = null; previa.src = urlVideo; previa.muted = false; previa.controls = true;
           btnGravar.style.display = "none"; btnEnviarVideo.style.display = ""; btnRegravar.style.display = "";
@@ -232,22 +280,24 @@
       btnEnviarVideo.addEventListener("click", function () {
         if (!blobVideo || enviando) return;
         if (blobVideo.size > MAX_BYTES) { mostrar("Video grande demais (acima de 8 MB). Grave de novo, mais curto.", "erro"); return; }
-        var alvo = alvoVideo, blob = blobVideo, tipoBase = (blob.type || mimeGravado).split(";")[0];
-        enviando = true; atualizarBotao(); btnEnviarVideo.style.display = "none"; mostrar("Enviando video...", "");
-        fetch(base + "/videos?laudo=" + encodeURIComponent(alvo), { method: "POST", headers: { "Content-Type": tipoBase }, body: blob })
-          .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) {
-            if (!r.ok) throw new Error(d.error || "Nao foi possivel enviar o video.");
-            return d;
-          }); })
-          .then(function () {
-            mostrar("Video enviado para o laudo " + alvo + " ✓", "ok");
+        var alvo = alvoVideo, blob = blobVideo, tipoBase = (blob.type || mimeGravado).split(";")[0], trocar = substituirId;
+        var url = base + "/videos?laudo=" + encodeURIComponent(alvo) + "&id=" + encodeURIComponent(idVideo) + (trocar ? "&substituir=" + encodeURIComponent(trocar) : "");
+        enviando = true; atualizarBotao(); btnEnviarVideo.style.display = "none"; btnRegravar.style.display = "none"; mostrar("Enviando video...", "");
+        enviarComTentativas(function () {
+          return fetch(url, { method: "POST", headers: { "Content-Type": tipoBase }, body: blob });
+        }, "o video")
+          .then(function (d) {
+            mostrar((trocar ? "Video regravado no laudo " : "Video enviado para o laudo ") + alvo + " ✓", "ok");
+            if (trocar) { var antigo = lista.querySelector('li[data-video-id="' + trocar + '"]'); if (antigo) antigo.remove(); }
             var li = document.createElement("li");
+            li.dataset.videoId = (d.video && d.video.id) || idVideo; li.dataset.laudo = alvo;
             var t = document.createElement("span");
-            t.textContent = "🎥 Laudo " + alvo + " ✓ (" + (blob.size / 1048576).toFixed(1).replace(".", ",") + " MB)";
-            li.appendChild(t); lista.insertBefore(li, lista.firstChild);
+            t.textContent = "🎥 Laudo " + alvo + " ✓ (" + mb(blob.size) + " MB)";
+            var rb = document.createElement("button"); rb.type = "button"; rb.setAttribute("data-regravar", ""); rb.textContent = "🔁 Regravar";
+            li.appendChild(t); li.appendChild(rb); lista.insertBefore(li, lista.firstChild);
             fecharGravador();
           })
-          .catch(function (e) { mostrar(e.message || "Erro ao enviar o video.", "erro"); btnEnviarVideo.style.display = ""; })
+          .catch(function (e) { mostrar(e.message || "Erro ao enviar o video.", "erro"); btnEnviarVideo.style.display = ""; btnRegravar.style.display = ""; })
           .then(function () { enviando = false; atualizarBotao(); });
       });
 

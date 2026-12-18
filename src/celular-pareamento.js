@@ -57,7 +57,7 @@ export function criarPareamentoCelular({ agora = Date.now } = {}) {
       limpar();
       const token = randomBytes(18).toString("base64url");
       const expiraEm = agora() + VALIDADE_MS;
-      tokens.set(token, { userId, workspaceUserId, criadoEm: agora(), expiraEm, fotos: [], laudoAberto: "", pcVistoEm: null, celularVistoEm: null, videosVersao: 0 });
+      tokens.set(token, { userId, workspaceUserId, criadoEm: agora(), expiraEm, fotos: [], laudoAberto: "", pcVistoEm: null, celularVistoEm: null, videosVersao: 0, fotosRecebidas: [], videosDoCelular: new Set() });
       return { token, expiraEm };
     },
 
@@ -67,7 +67,7 @@ export function criarPareamentoCelular({ agora = Date.now } = {}) {
       return dados ? { userId: dados.userId, workspaceUserId: dados.workspaceUserId, expiraEm: dados.expiraEm } : null;
     },
 
-    adicionarFoto(token, { laudo, foto } = {}) {
+    adicionarFoto(token, { laudo, foto, id } = {}) {
       limpar();
       const dados = exigir(token);
       const codigo = String(laudo || "").trim().toUpperCase();
@@ -76,8 +76,12 @@ export function criarPareamentoCelular({ agora = Date.now } = {}) {
       if (foto.length > MAX_FOTO_CHARS) throw falha("Foto grande demais. Tire outra.", 413);
       dados.celularVistoEm = agora();
       if (!pcOnline(dados) || dados.laudoAberto !== codigo) throw falha(`O laudo ${codigo} nao esta aberto no PC.`, 409);
+      // Reenvio da mesma foto (sinal caiu antes da resposta): nao entra duas vezes.
+      const envio = String(id || "");
+      if (envio && dados.fotosRecebidas.includes(envio)) return { pendentes: dados.fotos.length, repetida: true };
       if (dados.fotos.length >= MAX_FOTOS_PENDENTES) throw falha("Fotos demais aguardando o PC. Espere o PC receber.", 429);
       dados.fotos.push({ laudo: codigo, foto, enviadaEm: agora() });
+      if (envio) dados.fotosRecebidas = [...dados.fotosRecebidas.slice(-49), envio];
       return { pendentes: dados.fotos.length };
     },
 
@@ -94,9 +98,16 @@ export function criarPareamentoCelular({ agora = Date.now } = {}) {
     },
 
     // Sinal para o PC recarregar a lista de videos (sobe a cada video salvo).
-    videoSalvo(token) {
+    // Guarda o id para o celular poder regravar so o video que ele mesmo mandou.
+    videoSalvo(token, id) {
       const dados = achar(token);
-      if (dados) dados.videosVersao += 1;
+      if (!dados) return;
+      dados.videosVersao += 1;
+      if (id) dados.videosDoCelular.add(String(id));
+    },
+
+    videoDoCelular(token, id) {
+      return Boolean(achar(token)?.videosDoCelular.has(String(id || "")));
     },
 
     videosVersao(token) {

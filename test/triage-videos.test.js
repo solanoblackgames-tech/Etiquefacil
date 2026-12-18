@@ -272,3 +272,55 @@ test("laudo renomeado continua com os videos (lista pelo id do laudo, devolve o 
     assert.deepEqual(await store.listTriageVideos("owner-1", laudo.code), []);
   });
 });
+
+const enviarCom = (url, token, laudo, corpo, extra) =>
+  fetch(`${url}/api/celular/${token}/videos?laudo=${encodeURIComponent(laudo)}&${extra}`, { method: "POST", headers: { "Content-Type": "video/mp4" }, body: corpo });
+
+test("reenvio com o mesmo id (sinal caiu) nao duplica o video", async () => {
+  await comRotas(async ({ store, pareamento, url }) => {
+    const laudo = await novoLaudo(store);
+    const token = parear(pareamento, laudo.code);
+    const a = await (await enviarCom(url, token, laudo.code, bytes(100), "id=envio-abc-123")).json();
+    const b = await (await enviarCom(url, token, laudo.code, bytes(100), "id=envio-abc-123")).json();
+    assert.equal(a.video.id, "envio-abc-123");
+    assert.equal(b.repetido, true);
+    assert.equal((await store.listTriageVideos("owner-1", laudo.code)).length, 1);
+    assert.equal((await enviarCom(url, token, laudo.code, bytes(100), "id=x%20y")).status, 400);
+  });
+});
+
+test("regravar troca o video deste celular, mesmo no limite de 3; recusa video alheio ou de outro laudo", async () => {
+  await comRotas(async ({ store, pareamento, url }) => {
+    const laudo = await novoLaudo(store);
+    const outro = await novoLaudo(store, "owner-1", "SKU-VID-OUTRO", "operator-1");
+    assert.notEqual(outro.code, laudo.code);
+    const token = parear(pareamento, laudo.code);
+    for (let i = 1; i <= 3; i += 1) assert.equal((await enviarCom(url, token, laudo.code, bytes(100), `id=video-${i}-aaaa`)).status, 200);
+    // video gravado por outro celular (outro token) nao pode ser trocado por este
+    const alheio = await store.addTriageVideo("owner-1", { triageCode: outro.code, mime: "video/mp4", buffer: bytes(10) });
+    const r403 = await enviarCom(url, token, laudo.code, bytes(100), `id=novo-1-aaaa&substituir=${alheio.id}`);
+    assert.equal(r403.status, 403);
+    // troca no limite: o novo entra e o antigo sai
+    const troca = await enviarCom(url, token, laudo.code, bytes(300), "id=novo-2-aaaa&substituir=video-2-aaaa");
+    assert.equal(troca.status, 200);
+    const ids = (await store.listTriageVideos("owner-1", laudo.code)).map((v) => v.id).sort();
+    assert.deepEqual(ids, ["novo-2-aaaa", "video-1-aaaa", "video-3-aaaa"]);
+    // video deste celular, mas o PC agora esta em outro laudo
+    pareamento.informarLaudoAberto(token, "operator-1", outro.code);
+    const r409 = await enviarCom(url, token, outro.code, bytes(100), "id=novo-3-aaaa&substituir=video-1-aaaa");
+    assert.equal(r409.status, 409);
+    assert.equal((await store.listTriageVideos("owner-1", laudo.code)).length, 3);
+  });
+});
+
+test("foto reenviada com o mesmo id entra uma vez so", () => {
+  const p = criarPareamentoCelular({ agora: () => 1_000_000 });
+  const { token } = p.gerar({ userId: "u1", workspaceUserId: "w1" });
+  p.informarLaudoAberto(token, "u1", "LA1");
+  const foto = "data:image/jpeg;base64,/9j/4AAQ";
+  p.adicionarFoto(token, { laudo: "LA1", foto, id: "foto-1" });
+  assert.equal(p.adicionarFoto(token, { laudo: "LA1", foto, id: "foto-1" }).repetida, true);
+  assert.equal(p.consumirFotos(token, "u1").length, 1);
+  p.adicionarFoto(token, { laudo: "LA1", foto, id: "foto-1" });
+  assert.equal(p.consumirFotos(token, "u1").length, 0, "mesmo depois de o PC ja ter recebido");
+});
