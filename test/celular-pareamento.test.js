@@ -175,7 +175,7 @@ test("pagina do celular grava video com MediaRecorder baixo e nao usa capture pa
   const { readFile } = await import("node:fs/promises");
   const html = await readFile(new URL("../public/celular.html", import.meta.url), "utf8");
   assert.match(html, /videoBitsPerSecond: 500000/);
-  assert.match(html, /MAX_SEGUNDOS = 15/);
+  assert.match(html, /MAX_SEGUNDOS = 25/);
   assert.match(html, /\/videos\?laudo=/);
   assert.match(html, /Este celular nao grava video pelo navegador\./);
   assert.equal(html.split("capture=").length, 2, "capture so no input da foto");
@@ -188,4 +188,31 @@ test("server liga as rotas de video e a limpeza de 60 dias", async () => {
   assert.match(server, /purgeOldTriageVideos\(\{ days: DIAS_RETENCAO_VIDEO \}\)/);
   assert.match(server, /setInterval\(limparVideosAntigos, 6 \* 60 \* 60_000\)\.unref\(\)/);
   assert.ok(server.indexOf("registrarRotasVideoLaudo(app,") < server.indexOf('"/api/celular/:token/estado"'));
+});
+
+test("conexao nao vence com o celular aberto nem com o PC sem laudo; para no teto de 12 h", async () => {
+  const { SESSAO_MAX_MS } = await import("../src/celular-pareamento.js");
+  // Celular aberto (poll do estado) mantem viva sem o PC.
+  const a = criar();
+  for (let i = 0; i < 6; i += 1) { a.relogio.t += VALIDADE_MS - 1000; assert.ok(a.p.estado(a.token), `celular, volta ${i}`); }
+  // PC na lista da triagem (sem laudo aberto) mantem viva.
+  const b = criar();
+  for (let i = 0; i < 6; i += 1) { b.relogio.t += VALIDADE_MS - 1000; b.p.informarLaudoAberto(b.token, "u1", ""); }
+  assert.ok(b.p.resgatar(b.token));
+  assert.equal(b.p.estado(b.token).laudoAberto, "");
+  // Teto: 12 h desde o QR, mesmo com uso.
+  const c = criar();
+  const inicio = c.relogio.t;
+  while (c.relogio.t < inicio + SESSAO_MAX_MS - VALIDADE_MS) { c.relogio.t += 60_000; c.p.estado(c.token); }
+  c.relogio.t = inicio + SESSAO_MAX_MS;
+  assert.equal(c.p.estado(c.token), null);
+});
+
+test("front do PC: pareamento da foto renova sem laudo aberto e volta depois de recarregar", async () => {
+  const fs = await import("node:fs/promises");
+  const app = (await fs.readFile(new URL("../public/app.js", import.meta.url), "utf8")).replace(/\r\n/g, "\n");
+  const poll = app.slice(app.indexOf("async function pollCelularFotos"), app.indexOf("function receiveCelularFoto"));
+  assert.doesNotMatch(poll, /if \(!form\) return;/);
+  assert.match(app, /sessionStorage\.setItem\(CELULAR_STORAGE/);
+  assert.match(app, /restaurarCelularPareamento\(\)/);
 });

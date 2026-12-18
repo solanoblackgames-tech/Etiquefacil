@@ -1,6 +1,6 @@
 // Video curto do laudo (celular filmando o aparelho aberto): so uso interno, apagado apos 60 dias.
 // Constantes, SQL e helpers puros; a gravacao fica no store.js.
-export const MAX_VIDEO_BYTES = 5 * 1024 * 1024;
+export const MAX_VIDEO_BYTES = 8 * 1024 * 1024;
 export const MAX_VIDEOS_POR_LAUDO = 3;
 export const DIAS_RETENCAO_VIDEO = 60;
 export const VIDEO_MIMES = ["video/webm", "video/mp4"];

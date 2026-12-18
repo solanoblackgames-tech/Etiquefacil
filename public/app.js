@@ -2927,6 +2927,8 @@ async function showApp(user) {
   // O app.js e carregado com top-level await (bootstrap): adia ate o modulo terminar, senao as
   // constantes do leitor (declaradas no fim do arquivo) ainda nao existem.
   setTimeout(initCelularLeitor, 0);
+  // Celular da foto/video do laudo: volta conectado depois de recarregar a pagina.
+  setTimeout(() => { if (!state.celular) restaurarCelularPareamento(); refreshCelularButtons(); }, 0);
   await loadTriageDiagnosisLabels();
   const route = parseRoute(window.location.pathname);
   if (route.view === "transferAccept") {
@@ -15402,7 +15404,26 @@ function clearCelularPareamento() {
   closeCelularModal();
   clearInterval(state.celular?.pollTimer);
   state.celular = null;
+  celularPersistir();
   refreshCelularButtons();
+}
+
+// Guarda o pareamento da foto na aba (sessionStorage) para sobreviver a recarga da pagina.
+const CELULAR_STORAGE = "etiquefacil.celularFoto";
+
+function celularPersistir() {
+  const p = state.celular;
+  try {
+    if (!p) sessionStorage.removeItem(CELULAR_STORAGE);
+    else sessionStorage.setItem(CELULAR_STORAGE, JSON.stringify({ token: p.token, url: p.url, expiraEm: p.expiraEm, conectado: p.conectado }));
+  } catch { /* sessionStorage indisponivel: segue sem persistir */ }
+}
+
+function restaurarCelularPareamento() {
+  let salvo = null;
+  try { salvo = JSON.parse(sessionStorage.getItem(CELULAR_STORAGE) || "null"); } catch { salvo = null; }
+  if (!salvo?.token || !(salvo.expiraEm > Date.now())) return;
+  state.celular = { token: salvo.token, url: salvo.url, expiraEm: salvo.expiraEm, conectado: Boolean(salvo.conectado), renovarTimer: null, pollTimer: setInterval(pollCelularFotos, CELULAR_POLL_MS), busy: false };
 }
 
 async function gerarCelularPareamento() {
@@ -15410,6 +15431,7 @@ async function gerarCelularPareamento() {
   const anterior = state.celular || {};
   clearInterval(anterior.pollTimer);
   state.celular = { token: result.token, url: result.url, expiraEm: result.expiraEm, conectado: false, renovarTimer: anterior.renovarTimer || null, pollTimer: setInterval(pollCelularFotos, CELULAR_POLL_MS), busy: false };
+  celularPersistir();
   return state.celular;
 }
 
@@ -15458,9 +15480,9 @@ async function openCelularPareamento() {
 async function pollCelularFotos() {
   const pareamento = state.celular;
   if (!pareamento || pareamento.busy) return;
+  // Sem laudo aberto o PC continua avisando o servidor: a conexao com o celular nao vence (ate 12 h).
   const form = celularForm();
-  if (!form) return;
-  const laudo = normalizeCode(form.dataset.triageCode);
+  const laudo = form ? normalizeCode(form.dataset.triageCode) : "";
   pareamento.busy = true;
   try {
     const result = await api(`/api/celular/pareamento/${encodeURIComponent(pareamento.token)}/pc`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ laudo }) });
@@ -15471,13 +15493,14 @@ async function pollCelularFotos() {
       closeCelularModal();
       refreshCelularButtons();
     }
+    celularPersistir();
     for (const entry of result.fotos || []) receiveCelularFoto(entry);
     if (result.videosVersao !== undefined && result.videosVersao !== pareamento.videosVersao) {
       const primeira = pareamento.videosVersao === undefined;
       pareamento.videosVersao = result.videosVersao;
       if (!primeira) {
         reloadTriageVideos();
-        const message = form.querySelector(".message");
+        const message = form?.querySelector(".message");
         if (message) message.textContent = "Vídeo do celular salvo no laudo.";
       }
     }

@@ -130,6 +130,8 @@ export function criarPareamentoCelular({ agora = Date.now } = {}) {
       const dados = achar(token);
       if (!dados) return null;
       dados.celularVistoEm = agora();
+      // O celular aberto tambem mantem a conexao viva (ate o teto de 12 h desde o QR).
+      dados.expiraEm = Math.min(dados.criadoEm + SESSAO_MAX_MS, agora() + VALIDADE_MS);
       const online = pcOnline(dados);
       return { laudoAberto: online ? dados.laudoAberto : "", pcConectado: online, pcVistoEm: dados.pcVistoEm };
     }
