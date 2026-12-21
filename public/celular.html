@@ -46,6 +46,7 @@
     <div id="gravador">
       <video id="previa" muted playsinline></video>
       <div id="contador"></div>
+      <button type="button" class="botao cinza" id="trocarCamera" style="display:none">🔄 Trocar câmera</button>
       <button type="button" class="botao verde" id="gravar">⏺ Começar</button>
       <button type="button" class="botao verde" id="enviarVideo" style="display:none">Enviar</button>
       <button type="button" class="botao cinza" id="regravar" style="display:none">Gravar de novo</button>
@@ -74,6 +75,9 @@
       var btnEnviarVideo = document.getElementById("enviarVideo");
       var btnRegravar = document.getElementById("regravar");
       var btnCancelarVideo = document.getElementById("cancelarVideo");
+      var btnTrocar = document.getElementById("trocarCamera");
+      var CHAVE_CAMERA = "etiquefacil.cameraVideo";
+      var cameras = [], cameraAtual = "";
       var gravadorAberto = false;
       var MAX_SEGUNDOS = 25;
       var MAX_BYTES = 8 * 1024 * 1024;
@@ -193,6 +197,7 @@
         if (recorder && recorder.state !== "inactive") { recorder.onstop = null; try { recorder.stop(); } catch (e) {} }
         recorder = null; gravando = false;
         pararCamera(); limparRevisao();
+        btnTrocar.style.display = "none";
         gravadorEl.classList.remove("aberto"); gravadorAberto = false; substituirId = "";
         atualizarBotao();
       }
@@ -200,23 +205,100 @@
         btnGravar.style.display = ""; btnGravar.textContent = "⏺ Começar"; btnGravar.className = "botao verde";
         btnEnviarVideo.style.display = "none"; btnRegravar.style.display = "none"; btnCancelarVideo.style.display = "";
         contador.textContent = "Até " + MAX_SEGUNDOS + " s";
+        mostrarTroca();
       }
+      function nomeErro(e) {
+        var n = e && e.name;
+        if (n === "NotAllowedError") return "permissao negada";
+        if (n === "NotReadableError" || n === "AbortError") return "camera com defeito ou em uso";
+        if (n === "OverconstrainedError" || n === "NotFoundError") return "camera nao encontrada";
+        return n || "erro";
+      }
+      function lerCameraSalva() { try { return localStorage.getItem(CHAVE_CAMERA) || ""; } catch (e) { return ""; } }
+      function salvarCamera(id) { try { if (id) localStorage.setItem(CHAVE_CAMERA, id); else localStorage.removeItem(CHAVE_CAMERA); } catch (e) {} }
+      // Cameras traseiras do aparelho (0,5x, 1x, 2x...). Sem permissao os ids vem vazios e a lista fica vazia.
+      function listarCameras() {
+        if (!navigator.mediaDevices.enumerateDevices) return Promise.resolve(cameras);
+        return navigator.mediaDevices.enumerateDevices().then(function (ds) {
+          var vs = ds.filter(function (d) { return d.kind === "videoinput" && d.deviceId; });
+          var traseiras = vs.filter(function (d) { return !/front|frontal|user|selfie/i.test(d.label || ""); });
+          cameras = traseiras.length ? traseiras : vs;
+          return cameras;
+        }).catch(function () { return cameras; });
+      }
+      function indiceAtual() {
+        for (var i = 0; i < cameras.length; i++) { if (cameras[i].deviceId === cameraAtual) return i; }
+        return -1;
+      }
+      function mostrarTroca() {
+        if (cameras.length < 2 || gravando || blobVideo) { btnTrocar.style.display = "none"; return; }
+        var i = indiceAtual();
+        btnTrocar.style.display = "";
+        btnTrocar.textContent = "🔄 Trocar câmera" + (i >= 0 ? " (" + (i + 1) + " de " + cameras.length + ")" : "");
+      }
+      function pedirCamera(id) {
+        var v = { width: { ideal: 854 }, height: { ideal: 480 }, frameRate: { ideal: 24, max: 30 } };
+        if (id) v.deviceId = { exact: id }; else v.facingMode = "environment";
+        return navigator.mediaDevices.getUserMedia({ video: v, audio: false });
+      }
+      function usarStream(s) {
+        stream = s;
+        var t = s.getVideoTracks()[0];
+        var st = t && t.getSettings ? t.getSettings() : {};
+        cameraAtual = st.deviceId || cameraAtual;
+        // Video pelo navegador nem sempre liga o autofoco (ex.: Galaxy S25 de perto): pede foco continuo se a camera tiver.
+        try {
+          var caps = t && t.getCapabilities ? t.getCapabilities() : {};
+          if (caps.focusMode && caps.focusMode.indexOf("continuous") >= 0) t.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(function () {});
+        } catch (e) {}
+        previa.srcObject = s; previa.muted = true; previa.controls = false;
+        return listarCameras().then(function () { return previa.play().catch(function () {}); }).then(modoGravar);
+      }
+      // Lente com defeito (ex.: 0,5x quebrada) nao pode travar o video: tenta a camera escolhida antes,
+      // depois a traseira padrao, depois cada traseira do aparelho. A que abrir fica salva neste celular.
       function abrirCamera() {
-        limparRevisao();
-        return navigator.mediaDevices.getUserMedia({
-          video: { facingMode: "environment", width: { ideal: 854 }, height: { ideal: 480 }, frameRate: { ideal: 24, max: 30 } },
-          audio: false
-        }).then(function (s) {
-          stream = s; previa.srcObject = s; previa.muted = true; previa.controls = false;
-          return previa.play().catch(function () {});
-        }).then(modoGravar);
+        limparRevisao(); pararCamera();
+        var tentadas = {}, primeiroErro = null;
+        function tentar(id) {
+          pararCamera();
+          tentadas[id || "padrao"] = true;
+          return pedirCamera(id).then(function (s) { if (id) salvarCamera(id); return s; });
+        }
+        function guardar(e) { if (!primeiroErro) primeiroErro = e; }
+        var salva = lerCameraSalva();
+        var inicio = salva
+          ? tentar(salva).catch(function (e) { guardar(e); salvarCamera(""); return tentar(""); })
+          : tentar("");
+        return inicio.catch(function (e) {
+          guardar(e);
+          return listarCameras().then(function (lista) {
+            var resto = lista.filter(function (c) { return !tentadas[c.deviceId]; });
+            function proxima(i) {
+              if (i >= resto.length) return Promise.reject(primeiroErro);
+              return tentar(resto[i].deviceId).catch(function () { return proxima(i + 1); });
+            }
+            return proxima(0);
+          });
+        }).then(usarStream);
       }
+
+      // Lente que abre mas filma preto/borrado: o operador troca na mao e a escolha fica salva.
+      btnTrocar.addEventListener("click", function () {
+        if (gravando || btnTrocar.disabled || cameras.length < 2) return;
+        var prox = cameras[(indiceAtual() + 1) % cameras.length].deviceId;
+        btnTrocar.disabled = true; mostrar("", "");
+        pararCamera();
+        cameraAtual = prox;
+        pedirCamera(prox).then(function (s) { salvarCamera(prox); return usarStream(s); })
+          .catch(function (e) { mostrar("Esta camera nao abriu (" + nomeErro(e) + "). Toque em Trocar camera de novo.", "erro"); mostrarTroca(); })
+          .then(function () { btnTrocar.disabled = false; });
+      });
 
       function abrirGravador(aviso) {
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !escolherMime()) { mostrar("Este celular nao grava video pelo navegador.", "erro"); return false; }
         gravadorAberto = true; gravadorEl.classList.add("aberto"); atualizarBotao(); mostrar(aviso || "", "");
         alvoVideo = laudo;
-        abrirCamera().catch(function (e) { fecharGravador(); mostrar("Nao foi possivel abrir a camera" + (e && e.name === "NotAllowedError" ? " (permissao negada)." : "."), "erro"); });
+        abrirCamera().catch(function (e) { fecharGravador(); mostrar("Nao foi possivel abrir a camera (" + nomeErro(e) + ").", "erro"); });
         return true;
       }
 
@@ -261,7 +343,7 @@
         };
         var restante = MAX_SEGUNDOS;
         gravando = true;
-        btnGravar.textContent = "⏹ Parar"; btnGravar.className = "botao vermelho"; btnCancelarVideo.style.display = "none";
+        btnGravar.textContent = "⏹ Parar"; btnGravar.className = "botao vermelho"; btnCancelarVideo.style.display = "none"; btnTrocar.style.display = "none";
         contador.textContent = "Gravando... " + restante + " s";
         recorder.start(1000);
         timer = setInterval(function () {
@@ -273,7 +355,7 @@
 
       btnRegravar.addEventListener("click", function () {
         mostrar("", "");
-        abrirCamera().catch(function () { fecharGravador(); mostrar("Nao foi possivel abrir a camera.", "erro"); });
+        abrirCamera().catch(function (e) { fecharGravador(); mostrar("Nao foi possivel abrir a camera (" + nomeErro(e) + ").", "erro"); });
       });
       btnCancelarVideo.addEventListener("click", function () { fecharGravador(); });
 
