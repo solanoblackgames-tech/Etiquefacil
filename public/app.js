@@ -14237,6 +14237,7 @@ async function createTriageItem(event) {
   $("#triageMessage").style.color = "";
   $("#triageMessage").textContent = "Gerando etiqueta...";
   try {
+    clearTriageProductOfOtherSku(form);
     // Salva os dados confirmados sem esperar consultas externas.
     const response = await api("/api/triage/items", {
       method: "POST",
@@ -14244,6 +14245,7 @@ async function createTriageItem(event) {
       body: JSON.stringify(Object.fromEntries(new FormData(form)))
     });
     form.reset();
+    clearTriageProduct(form);
     renderTriageLookupPreview(null);
     state.triageItems = [response.item, ...state.triageItems.filter((item) => item.code !== response.item.code)];
     state.selectedTriageCode = response.item.code;
@@ -14331,6 +14333,7 @@ async function lookupTriageSku() {
 async function hydrateTriageProductFromSku(form, { showNotFound = false } = {}) {
   const sku = String(form?.elements?.sku?.value || "").trim();
   if (!sku) return null;
+  clearTriageProductOfOtherSku(form);
   const hasProductData = ["descricao", "ean", "asin", "productCode"].some((name) => String(form.elements?.[name]?.value || "").trim());
   if (hasProductData) return null;
   let response;
@@ -14410,6 +14413,27 @@ async function lookupTriageCode() {
   }
 }
 
+const TRIAGE_PRODUCT_FIELDS = [
+  "productCode", "descricao", "ean", "asin", "valorUnit", "precoCusto",
+  "alturaCaixa", "larguraCaixa", "comprimentoCaixa", "pesoCaixa"
+];
+
+// form.reset() nao limpa <input type="hidden">: sem isto o codigo e o preco de um produto vao para o laudo do proximo.
+function clearTriageProduct(form) {
+  for (const name of TRIAGE_PRODUCT_FIELDS) {
+    const input = form.elements.namedItem(name);
+    if (input) input.value = "";
+  }
+  delete form.dataset.productSku;
+}
+
+function clearTriageProductOfOtherSku(form) {
+  const filledSku = form.dataset.productSku;
+  if (filledSku === undefined) return;
+  const sku = String(form.elements.namedItem("sku")?.value || "").trim().toUpperCase();
+  if (sku !== filledSku) clearTriageProduct(form);
+}
+
 function fillTriageProduct(product) {
   const form = $("#triageCreateForm");
   for (const [name, value] of Object.entries({
@@ -14428,6 +14452,7 @@ function fillTriageProduct(product) {
     const input = form.elements.namedItem(name);
     if (input) input.value = value || "";
   }
+  form.dataset.productSku = String(product.sku || "").trim().toUpperCase();
 }
 
 function renderTriageLookupPreview(product, message = "") {
