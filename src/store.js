@@ -2836,6 +2836,8 @@ export async function updateTriageItemDetails({ userId, code, payload = {} }) {
   return enrichTriageGradeComparisonFromDb(db, userId, item, lotIds);
 }
 
+// Com SKU, so o produto daquele SKU muda: codigo ML/EAN se repete entre modelos e o laudo pode trazer
+// o codigo de outro produto. O codigo so vale quando o laudo nao tem SKU.
 export async function updateProductRegistrationFromTriage({ userId, item }) {
   await ensureStore();
   const sku = normalizeCode(item?.sku);
@@ -2854,8 +2856,8 @@ export async function updateProductRegistrationFromTriage({ userId, item }) {
         where exists (select 1 from lots l where l.id = p.lot_id and l.user_id = $1)
           and (
             ($2 <> '' and upper(trim(p.sku)) = upper(trim($2)))
-            or ($3 <> '' and upper(trim(p.codigo_ml)) = upper(trim($3)))
-            or ($5 <> '' and upper(trim(p.codigo_ml)) = upper(trim($5)))
+            or ($2 = '' and $3 <> '' and upper(trim(p.codigo_ml)) = upper(trim($3)))
+            or ($2 = '' and $5 <> '' and upper(trim(p.codigo_ml)) = upper(trim($5)))
           )
         returning *
       `,
@@ -2868,8 +2870,8 @@ export async function updateProductRegistrationFromTriage({ userId, item }) {
   const lotIds = new Set((db.lots || []).filter((lot) => lot.userId === userId).map((lot) => lot.id));
   const product = (db.products || []).find((candidate) => {
     if (!lotIds.has(candidate.lotId)) return false;
-    return (sku && normalizeCode(candidate.sku) === sku) ||
-      (productCode && normalizeCode(candidate.codigoMl) === productCode) ||
+    if (sku) return normalizeCode(candidate.sku) === sku;
+    return (productCode && normalizeCode(candidate.codigoMl) === productCode) ||
       (asin && normalizeCode(candidate.codigoMl) === asin);
   });
   if (!product) return null;
