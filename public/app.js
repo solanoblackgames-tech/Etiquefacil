@@ -538,6 +538,9 @@ function bindEvents() {
   });
   $("#conferenceSettingsForm").addEventListener("submit", saveConferenceSettings);
   $("#priceDisplaySettingsForm").addEventListener("submit", savePriceDisplaySettings);
+  $("#lotKeyGenerate").addEventListener("click", generateLotKey);
+  $("#lotKeyRevoke").addEventListener("click", revokeLotKey);
+  $("#lotKeyCopy").addEventListener("click", copyLotKey);
   $("#triageTransferSettingsForm").addEventListener("submit", saveTriageTransferSettings);
   $("#operatorForm").addEventListener("submit", createOperator);
   $("#operatorInviteButton").addEventListener("click", generateOperatorInvite);
@@ -4265,6 +4268,74 @@ async function savePriceDisplaySettings(event) {
   }
 }
 
+// Chave de lancamento de lote: o texto so existe na resposta de "gerar" e some ao sair da tela.
+function renderLotKey(chave, texto = "") {
+  state.lotKey = chave || null;
+  const uso = chave?.ultimoUso;
+  $("#lotKeyStatus").textContent = !chave
+    ? "Nenhuma chave ativa."
+    : `Chave ativa, final ${chave.final}, criada em ${formatDateTime(chave.criadaEm)}. ${uso ? `Último lote: ${uso.lote}, em ${formatDateTime(uso.em)}.` : "Ainda não foi usada."}`;
+  $("#lotKeyGenerate").textContent = chave ? "Trocar chave" : "Gerar chave";
+  $("#lotKeyRevoke").classList.toggle("hidden", !chave);
+  $("#lotKeyNew").classList.toggle("hidden", !texto);
+  $("#lotKeyValue").value = texto;
+}
+
+function showLotKeyMessage(text, ok = false) {
+  const message = $("#lotKeyMessage");
+  message.style.color = ok ? "#0f766e" : "";
+  message.textContent = text;
+}
+
+async function runLotKeyAction(action) {
+  const buttons = [$("#lotKeyGenerate"), $("#lotKeyRevoke")];
+  buttons.forEach((button) => { button.disabled = true; });
+  showLotKeyMessage("");
+  try {
+    await action();
+  } catch (error) {
+    showLotKeyMessage(error.message);
+  } finally {
+    buttons.forEach((button) => { button.disabled = false; });
+  }
+}
+
+function loadLotKey() {
+  return runLotKeyAction(async () => {
+    $("#lotKeyNew").classList.add("hidden");
+    $("#lotKeyValue").value = "";
+    renderLotKey((await api("/api/profile/chave-lote")).chave);
+  });
+}
+
+function generateLotKey() {
+  if (state.lotKey && !confirm("Trocar a chave? A atual para de funcionar na hora.")) return;
+  return runLotKeyAction(async () => {
+    const response = await api("/api/profile/chave-lote", { method: "POST" });
+    renderLotKey(response.chave, response.texto);
+    showLotKeyMessage("Chave gerada. Copie e guarde no cofre do agente.", true);
+  });
+}
+
+function revokeLotKey() {
+  if (!confirm("Revogar a chave? O agente deixa de lançar lotes na hora.")) return;
+  return runLotKeyAction(async () => {
+    renderLotKey((await api("/api/profile/chave-lote", { method: "DELETE" })).chave);
+    showLotKeyMessage("Chave revogada.", true);
+  });
+}
+
+async function copyLotKey() {
+  const input = $("#lotKeyValue");
+  try {
+    await navigator.clipboard.writeText(input.value);
+    showLotKeyMessage("Chave copiada.", true);
+  } catch {
+    input.select();
+    showLotKeyMessage("Não foi possível copiar sozinho. Use Ctrl+C no texto selecionado.");
+  }
+}
+
 function getBlingCallbackMessage() {
   const params = new URLSearchParams(window.location.search);
   if (params.get("bling") === "connected") return "Integracao Bling autorizada com sucesso.";
@@ -4300,6 +4371,7 @@ function setProfileSection(section = "entries") {
   if (section === "conferenceSettings") {
     renderConferenceSettings();
     refreshPriceDisplaySettingsForm();
+    loadLotKey();
   }
   if (section === "triageRules") {
     renderTriageTransferSettings();
