@@ -1709,6 +1709,8 @@ function applyReportDepositAliases(db, ownerEmail) {
 
 // Painel de TV: bipados, cadastrados, triados e transferidos (hoje, mes, ano) + destinos do ano.
 const TV_DASHBOARD_SETTINGS_KEY = "tv_dashboard";
+const LOT_KEY_SETTINGS_KEY = "lot_launch_key";
+const LOT_KEY_USE_SETTINGS_KEY = "lot_launch_key_use";
 const TV_DASHBOARD_METRICS = ["scanned", "created", "triaged", "transferred"];
 
 export async function getTvDashboardStats(userId, now = new Date()) {
@@ -1923,6 +1925,52 @@ async function saveUserSettingValue(userId, key, value) {
     db.userSettings.push({ userId, key, value, createdAt: now, updatedAt: now });
   }
   await writeDb(db);
+}
+
+// Chave de lancamento de lote (src/chave-lote.js): o banco guarda so o hash.
+// O ultimo uso fica em outra linha, para nunca regravar uma chave que acabou de ser trocada ou revogada.
+export async function getLotKeyStatus(userId) {
+  const value = await getUserSettingValue(userId, LOT_KEY_SETTINGS_KEY);
+  if (!value?.hash) return null;
+  const use = await getUserSettingValue(userId, LOT_KEY_USE_SETTINGS_KEY);
+  return {
+    final: value.final || "",
+    criadaEm: value.criadaEm || null,
+    ultimoUso: use?.em && use.em >= value.criadaEm ? { em: use.em, lote: use.lote || "" } : null
+  };
+}
+
+export async function saveLotKey(userId, { hash, final }) {
+  await saveUserSettingValue(userId, LOT_KEY_SETTINGS_KEY, { hash, final, criadaEm: new Date().toISOString() });
+  return getLotKeyStatus(userId);
+}
+
+export async function revokeLotKey(userId) {
+  await saveUserSettingValue(userId, LOT_KEY_SETTINGS_KEY, {});
+}
+
+export async function recordLotKeyUse(userId, lote) {
+  await saveUserSettingValue(userId, LOT_KEY_USE_SETTINGS_KEY, { em: new Date().toISOString(), lote });
+}
+
+// So vale enquanto a conta for de dono: excluida ou rebaixada a operador, a chave para de funcionar.
+export async function findOwnerIdByLotKeyHash(hash) {
+  if (!/^[a-f0-9]{64}$/.test(String(hash || ""))) return null;
+  await ensureStore();
+  if (hasPostgres()) {
+    const result = await query(
+      `select s.user_id
+         from user_settings s
+         join users u on u.id = s.user_id
+        where s.key = $1 and s.value->>'hash' = $2 and u.parent_user_id is null
+        limit 1`,
+      [LOT_KEY_SETTINGS_KEY, hash]
+    );
+    return result.rows[0]?.user_id || null;
+  }
+  const db = await readDb();
+  const userId = (db.userSettings || []).find((item) => item.key === LOT_KEY_SETTINGS_KEY && item.value?.hash === hash)?.userId;
+  return (db.users || []).some((user) => user.id === userId && !user.parentUserId) ? userId : null;
 }
 
 // Vendas lancadas a mao no painel (copiadas do Bling); null desliga e volta para a leitura automatica.
@@ -4446,7 +4494,7 @@ function percent(value, total) {
   return Math.round((Number(value || 0) / Number(total || 0)) * 100);
 }
 
-export async function createLotFromImport({ userId, originalName, auctionPercent, fornecedor, skuPrefix, imported, averageCost = 0, costMode = "fixed", costPercent = 0 }) {
+export async function createLotFromImport({ userId, originalName, auctionPercent, fornecedor, skuPrefix, imported, averageCost = 0, costMode = "fixed", costPercent = 0, ocultoOperadores = false, recusarRepetido = false }) {
   await ensureStore();
   const tipoCusto = costMode === "variable" ? "variable" : "fixed";
   const lot = {
@@ -4461,6 +4509,7 @@ export async function createLotFromImport({ userId, originalName, auctionPercent
     prefixoSku: skuPrefix,
     proximoSequencialSku: imported.nextSequence,
     noSheetSuggestions: normalizeNoSheetSuggestions(imported.suggestions || []),
+    ocultoOperadores: Boolean(ocultoOperadores),
     createdAt: new Date().toISOString()
   };
 
@@ -4475,7 +4524,14 @@ export async function createLotFromImport({ userId, originalName, auctionPercent
     const client = await getPgPool().connect();
     try {
       await client.query("begin");
+      if (recusarRepetido) {
+        // Trava por conta: dois envios ao mesmo tempo nao passam juntos pela checagem.
+        await client.query("select pg_advisory_xact_lock(hashtext($1))", [`lote-agente:${userId}`]);
+        const existing = await client.query("select nome_arquivo, prefixo_sku from lots where user_id = $1", [userId]);
+        assertLotNotRepeated(lot, existing.rows.map((row) => ({ nomeArquivo: row.nome_arquivo, prefixoSku: row.prefixo_sku })));
+      }
       await insertLotRows(client, { lots: [lot], products, rzItems });
+      if (lot.ocultoOperadores) await client.query("update lots set oculto_operadores = true where id = $1", [lot.id]);
       for (const product of products) {
         await mergePendingCatalogRequestPg(client, await buildLotCatalogRequestPg(client, { userId, lot, product }));
       }
@@ -4490,6 +4546,7 @@ export async function createLotFromImport({ userId, originalName, auctionPercent
   }
 
   const db = await readDb();
+  if (recusarRepetido) assertLotNotRepeated(lot, db.lots.filter((item) => item.userId === userId));
   db.lots.push(lot);
   db.products.push(...products);
   db.rzItems.push(...rzItems);
@@ -4498,6 +4555,17 @@ export async function createLotFromImport({ userId, originalName, auctionPercent
   }
   await writeDb(db);
   return summarizeLot(db, lot);
+}
+
+function assertLotNotRepeated(lot, existingLots) {
+  const name = (value) => String(value || "").trim().replace(/\.xlsx?$/i, "").replace(/\s+/g, " ").toLowerCase();
+  const prefix = (value) => String(value || "").trim().toUpperCase();
+  const repeated = existingLots.find((item) => prefix(item.prefixoSku) === prefix(lot.prefixoSku) || name(item.nomeArquivo) === name(lot.nomeArquivo));
+  if (!repeated) return;
+  const error = new Error(`Ja existe o lote "${repeated.nomeArquivo}" (prefixo ${repeated.prefixoSku}). Nada foi lancado.`);
+  error.status = 409;
+  error.code = "LOTE_REPETIDO";
+  throw error;
 }
 
 export async function addImportedRzsToLot({ userId, lotId, imported }) {

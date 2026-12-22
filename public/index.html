@@ -9,7 +9,7 @@
         window.location.replace("http://localhost:3105/");
       }
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261216-popup-bipado" />
+    <link rel="stylesheet" href="/styles.css?v=20261222-chave-lote" />
   </head>
   <body>
     <main id="auth" class="auth auth-login">
@@ -359,6 +359,26 @@
               </div>
             </form>
             <p id="priceDisplaySettingsMessage" class="message"></p>
+          </section>
+
+          <section class="entry-panel">
+            <div class="panel-heading">
+              <span class="muted">Perfil</span>
+              <h3>Chave de lançamento de lote</h3>
+            </div>
+            <p class="muted">Para um agente lançar lotes sem a sua senha. A chave só cria lote, sempre oculto dos operadores. Quem libera é você.</p>
+            <p id="lotKeyStatus"></p>
+            <div id="lotKeyNew" class="hidden">
+              <label>Copie agora: esta chave não aparece de novo
+                <input id="lotKeyValue" readonly autocomplete="off" />
+              </label>
+            </div>
+            <div class="settings-actions">
+              <button id="lotKeyCopy" class="hidden" type="button">Copiar chave</button>
+              <button id="lotKeyGenerate" type="button">Gerar chave</button>
+              <button id="lotKeyRevoke" class="ghost hidden" type="button">Revogar chave</button>
+            </div>
+            <p id="lotKeyMessage" class="message"></p>
           </section>
         </section>
 
@@ -934,6 +954,6 @@
     </section>
 
     <script src="/globalview-errors.js" type="module"></script>
-    <script src="/app.js?v=20261216-popup-bipado" type="module"></script>
+    <script src="/app.js?v=20261222-chave-lote" type="module"></script>
   </body>
 </html>

@@ -13,6 +13,7 @@ import PDFDocument from "pdfkit";
 import XLSX from "xlsx";
 import { pareamentoCelular } from "./celular-pareamento.js";
 import { registrarRotasVideoLaudo } from "./triage-videos-rotas.js";
+import { registrarRotasChaveLote } from "./chave-lote.js";
 import { DIAS_RETENCAO_VIDEO } from "./triage-videos.js";
 import { codigoDoScan, pareamentoAgrupamento, registrarRotasCelularAgrupamento } from "./celular-agrupamento.js";
 import { leitorCelular, registrarRotasCelularLeitor } from "./celular-leitor.js";
@@ -82,6 +83,11 @@ import {
   createOrUpdateTriageTransfer,
   createTransferLot,
   createLotFromImport,
+  findOwnerIdByLotKeyHash,
+  getLotKeyStatus,
+  recordLotKeyUse,
+  revokeLotKey,
+  saveLotKey,
   createManualExternalExcess,
   createOperator,
   createOperatorInvite,
@@ -2489,6 +2495,17 @@ app.post("/api/lots", requireAuth, requireOwner, upload.single("file"), async (r
   } catch (error) {
     sendError(res, error);
   }
+});
+
+// Chave restrita: um agente externo so lanca lote, sempre oculto dos operadores.
+registrarRotasChaveLote(app, {
+  store: { getLotKeyStatus, saveLotKey, revokeLotKey, recordLotKeyUse, findOwnerIdByLotKeyHash, createLotFromImport },
+  requireAuth,
+  requireOwner,
+  workspaceUserId,
+  sendError,
+  importarPlanilha: importSpecialistWorkbook,
+  aplicarNcm: async (userId, imported) => applyNcmByCategory(imported, await getUserConferenceSettings(userId))
 });
 
 app.use("/api/private-classes", privateClassRoutes({ requireAuth, requireTriageAccess, requireOwner, workspaceUserId, getUserLotDetail, syncLotSupplier: syncPrivateClassLotSupplier }));
