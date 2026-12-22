@@ -10,7 +10,7 @@ Um agente externo vai lançar os lotes já conferidos. Hoje só existe login por
 
 ## O que recusa, sem gravar nada
 - Chave ausente, errada ou revogada (401), antes de ler o arquivo.
-- Percentual fora de 0 a 100, fornecedor ou prefixo vazio, arquivo que não é .xlsx (400).
+- Percentual zero, negativo ou acima de 100, fornecedor ou prefixo vazio, arquivo que não é .xlsx (400).
 - Total de peças diferente de `quantidadeEsperada` (422).
 - Prefixo de SKU ou nome de arquivo que já existe na conta (409). A checagem e a gravação usam uma trava por conta, para dois envios simultâneos não duplicarem o lote.
 

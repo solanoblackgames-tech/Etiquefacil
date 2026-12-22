@@ -4278,6 +4278,7 @@ function renderLotKey(chave, texto = "") {
   $("#lotKeyGenerate").textContent = chave ? "Trocar chave" : "Gerar chave";
   $("#lotKeyRevoke").classList.toggle("hidden", !chave);
   $("#lotKeyNew").classList.toggle("hidden", !texto);
+  $("#lotKeyCopy").classList.toggle("hidden", !texto);
   $("#lotKeyValue").value = texto;
 }
 
@@ -4302,8 +4303,7 @@ async function runLotKeyAction(action) {
 
 function loadLotKey() {
   return runLotKeyAction(async () => {
-    $("#lotKeyNew").classList.add("hidden");
-    $("#lotKeyValue").value = "";
+    renderLotKey(state.lotKey);
     renderLotKey((await api("/api/profile/chave-lote")).chave);
   });
 }

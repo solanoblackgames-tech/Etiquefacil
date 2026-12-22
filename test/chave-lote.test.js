@@ -142,6 +142,14 @@ test("recusa quantidade divergente e lote repetido sem gravar nada", async (t) =
   });
 });
 
+test("nome de arquivo com acento chega inteiro", async (t) => {
+  await withBagStore(async (store) => {
+    const { lancar, gerar } = await subir(t, store);
+    const res = await lancar(await gerar(), { nome: "LEILÃO Nº 10.xlsx" });
+    assert.equal((await res.json()).lote.nomeArquivo, "LEILÃO Nº 10.xlsx");
+  });
+});
+
 test("falha ao anotar o uso nao transforma lote criado em erro", async (t) => {
   await withBagStore(async (store) => {
     t.mock.method(console, "error", () => {});

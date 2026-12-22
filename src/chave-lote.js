@@ -45,7 +45,7 @@ export function registrarRotasChaveLote(app, deps) {
     store, requireAuth, requireOwner, workspaceUserId, importarPlanilha, aplicarNcm,
     sendError = (res, error) => res.status(error.status || 400).json({ error: error.message })
   } = deps;
-  const receberPlanilha = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_PLANILHA_BYTES, files: 1 } }).single("file");
+  const receberPlanilha = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_PLANILHA_BYTES, files: 1 }, defParamCharset: "utf8" }).single("file");
   const rota = (handler) => async (req, res) => {
     try {
       res.setHeader("Cache-Control", "no-store");
