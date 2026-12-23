@@ -100,7 +100,7 @@ const PAGE_STYLE = "body{margin:0;font-family:system-ui,-apple-system,Segoe UI,R
   + "dl{margin:0}dt{font-size:.75rem;text-transform:uppercase;color:#6b7280;margin-top:10px}dd{margin:2px 0 0;font-size:1rem;word-break:break-word}"
   + "img{display:block;width:100%;height:auto;border-radius:8px;margin:0 0 10px}";
 
-function page(title, body) {
+export function renderPublicPage(title, body) {
   return `<!doctype html>\n<html lang="pt-BR"><head><meta charset="utf-8">`
     + `<meta name="viewport" content="width=device-width, initial-scale=1">`
     + `<meta name="robots" content="noindex">`
@@ -113,7 +113,7 @@ function field(label, value) {
   return `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(text)}</dd>`;
 }
 
-export function renderPublicLaudoHtml(item = {}, { photoUrls = [], diagnosisLabel = "" } = {}) {
+export function renderPublicLaudoHtml(item = {}, { photoUrls = [], diagnosisLabel = "", before = "", note = "" } = {}) {
   const photos = (photoUrls || []).map((url, index) => `<img src="${escapeHtml(url)}" alt="Foto ${index + 1} do teste" loading="lazy">`).join("");
   const fields = [
     field("SKU", item.sku),
@@ -123,22 +123,31 @@ export function renderPublicLaudoHtml(item = {}, { photoUrls = [], diagnosisLabe
     field("Grade", item.gradeAvaliada),
     field("Data do teste", formatDate(item.diagnosedAt))
   ].join("");
-  const body = `<h1>${escapeHtml(item.descricao || "Laudo do produto")}</h1>`
+  const body = `${before}<h1>${escapeHtml(item.descricao || "Laudo do produto")}</h1>`
+    + (note ? `<section class="card">${escapeHtml(note)}</section>` : "")
     + (photos ? `<section class="card">${photos}</section>` : "")
     + `<section class="card"><dl>${fields}</dl></section>`;
-  return page(item.descricao ? `Laudo - ${item.descricao}` : "Laudo do produto", body);
+  return renderPublicPage(item.descricao ? `Laudo - ${item.descricao}` : "Laudo do produto", body);
 }
 
-export function renderPublicLaudoUnavailableHtml() {
-  return page("Laudo indisponivel", `<section class="card"><h1>Nao foi possivel abrir o laudo agora. Tente de novo em instantes.</h1></section>`);
+export function renderPublicLaudoUnavailableHtml(before = "") {
+  return renderPublicPage("Laudo indisponivel", `${before}<section class="card"><h1>Nao foi possivel abrir o laudo agora. Tente de novo em instantes.</h1></section>`);
 }
 
-export function renderPublicLaudoNotFoundHtml() {
-  return page("Laudo nao encontrado", `<section class="card"><h1>Laudo nao encontrado.</h1></section>`);
+export function renderPublicLaudoNotFoundHtml(before = "") {
+  return renderPublicPage("Laudo nao encontrado", `${before}<section class="card"><h1>Laudo nao encontrado.</h1></section>`);
 }
 
 // Handlers das rotas publicas. `getItem(token)` e `getLabel(item)` vem do server (store), para testar sem Express.
-export function createPublicLaudoHandlers({ getItem, getLabel, onError = (error) => console.error("laudo publico:", error) }) {
+// `basePath`, `before` (HTML pronto, ja escapado) e `note(item)` servem ao login "So laudos" (so-laudos.js).
+export function createPublicLaudoHandlers({
+  getItem,
+  getLabel,
+  onError = (error) => console.error("laudo publico:", error),
+  basePath = (token) => `/p/${encodeURIComponent(token)}`,
+  before = "",
+  note = () => ""
+}) {
   const UNAVAILABLE = Symbol("unavailable");
   async function load(token) {
     try {
@@ -151,12 +160,12 @@ export function createPublicLaudoHandlers({ getItem, getLabel, onError = (error)
   function notFound(res) {
     res.status(404).setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.type("html").send(renderPublicLaudoNotFoundHtml());
+    res.type("html").send(renderPublicLaudoNotFoundHtml(before));
   }
   function unavailable(res) {
     res.status(503).setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.type("html").send(renderPublicLaudoUnavailableHtml());
+    res.type("html").send(renderPublicLaudoUnavailableHtml(before));
   }
   return {
     async page(req, res) {
@@ -164,7 +173,7 @@ export function createPublicLaudoHandlers({ getItem, getLabel, onError = (error)
       if (item === UNAVAILABLE) return unavailable(res);
       if (!item) return notFound(res);
       const count = listLaudoPhotos(item.diagnosisPhoto).length;
-      const photoUrls = Array.from({ length: count }, (_, index) => `/p/${encodeURIComponent(req.params.token)}/foto/${index + 1}`);
+      const photoUrls = Array.from({ length: count }, (_, index) => `${basePath(req.params.token)}/foto/${index + 1}`);
       let diagnosisLabel = "";
       try {
         diagnosisLabel = (await getLabel(item)) || "";
@@ -173,7 +182,7 @@ export function createPublicLaudoHandlers({ getItem, getLabel, onError = (error)
       }
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("X-Content-Type-Options", "nosniff");
-      res.type("html").send(renderPublicLaudoHtml(item, { photoUrls, diagnosisLabel: diagnosisLabel || item.diagnosisCondition || "" }));
+      res.type("html").send(renderPublicLaudoHtml(item, { photoUrls, diagnosisLabel: diagnosisLabel || item.diagnosisCondition || "", before, note: note(item) }));
     },
     async photo(req, res) {
       const item = await load(req.params.token);
