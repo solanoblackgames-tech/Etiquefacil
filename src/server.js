@@ -65,6 +65,7 @@ import { DEFAULT_NCM_BY_CATEGORY } from "./ncm-categories.js";
 import { confirmTotalAndQueue, dispatchBagAndSync, recordBagMissingTriage, operatorActorId, receivePieceAndSync, receiveScanForOperator, runStockTransferJob, syncTransferLotToBling } from "./bag-dispatch.js";
 import { bagForceReceiveRefusal, bagManualBlingRefusal, findTriageDiagnosisOption, transferItemsForBling, transferQrPath } from "./bags.js";
 import { sessionUserGuard } from "./session-user-guard.js";
+import { isLaudoViewer, laudoViewerGate } from "./so-laudos.js";
 import { buildSecuritySealsPdf, fullPageSealQuantity, normalizeSecuritySealOptions } from "./security-seals.js";
 import { buildWmsLocationLabelsPdf, buildWmsPositionCodes, normalizeExpeditionDocument, normalizeWmsDeposit } from "./wms-labels.js";
 import { buildPickingReportPage, buildShippingLabelPrintPage, buildShippingLabelWithDanfeKey } from "./shipping-labels.js";
@@ -321,6 +322,8 @@ app.use(
 app.use("/api", rememberSessionUser());
 // Aba aberta com um usuario e login trocado em outra aba: recusa antes de gravar no nome errado.
 app.use("/api", sessionUserGuard());
+// Login "So laudos": antes dos arquivos estaticos e de todas as rotas; so passa o que o modulo libera.
+app.use(laudoViewerGate({ refreshUser: refreshSessionUser, findItem: lookupTriageItemByScan, getLabel: laudoLabel }));
 clientErrorRoute(app, { tenantIds: config.globalviewTenantIds });
 app.use((req, res, next) => {
   const originalJson = res.json.bind(res);
@@ -632,9 +635,9 @@ app.get("/api/operators", requireAuth, requireOperatorStatsAccess, async (req, r
 
 app.post("/api/operators", requireAuth, requireOwner, async (req, res) => {
   try {
-    const { name, email, password } = req.body;
+    const { name, email, password, soLaudos } = req.body;
     if (!name || !email || !password) throw new Error("Informe nome, e-mail e senha.");
-    res.json({ operator: await createOperator({ ownerUserId: workspaceUserId(req), name, email, password }) });
+    res.json({ operator: await createOperator({ ownerUserId: workspaceUserId(req), name, email, password, soLaudos: soLaudos === true || soLaudos === "on" }) });
   } catch (error) {
     sendError(res, error);
   }
@@ -1123,10 +1126,7 @@ app.get("/tv/:token", (req, res) => {
 // Laudo publico de leilao (QR da etiqueta): sem login, so o token abre.
 const publicLaudo = createPublicLaudoHandlers({
   getItem: getTriageItemByPublicToken,
-  getLabel: async (item) => {
-    const settings = await getUserTriageTransferSettings(item.userId);
-    return findTriageDiagnosisOption(settings, item.diagnosisCondition)?.label || "";
-  }
+  getLabel: laudoLabel
 });
 app.get("/p/:token", (req, res) => publicLaudo.page(req, res).catch((error) => sendError(res, error)));
 app.get("/p/:token/foto/:n", (req, res) => publicLaudo.photo(req, res).catch((error) => sendError(res, error)));
@@ -3730,6 +3730,7 @@ async function requireAuth(req, res, next) {
   try {
     const user = await refreshSessionUser(req);
     if (!user) return res.status(401).json({ error: "Faça login para continuar." });
+    if (isLaudoViewer(user)) return res.status(403).json({ error: "Este login so visualiza laudos." });
     next();
   } catch (error) {
     sendError(res, error);
@@ -3966,7 +3967,7 @@ function isOwnerSession(req) {
 function isOperatorSession(req) {
   const user = req.session?.user;
   const role = user?.role || (user?.parentUserId ? "operator" : "owner");
-  return ["operator", "account_admin"].includes(role);
+  return ["operator", "account_admin", "laudo_viewer"].includes(role);
 }
 
 function sanitizeOperatorCostPayload(req, payload) {
@@ -4012,6 +4013,11 @@ const OPERATOR_HIDDEN_COST_FIELDS = new Set([
   "percentualArremate",
   "percentual_arremate"
 ]);
+
+async function laudoLabel(item) {
+  const settings = await getUserTriageTransferSettings(item.userId);
+  return findTriageDiagnosisOption(settings, item.diagnosisCondition)?.label || "";
+}
 
 function triageStatusUrl(req, code) {
   return `${req.protocol}://${req.get("host")}/laudo/${encodeURIComponent(code)}`;

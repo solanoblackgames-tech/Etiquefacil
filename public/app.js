@@ -2905,6 +2905,8 @@ function unitTitleSuggestion(description) {
 }
 
 async function showApp(user) {
+  // Login "So laudos" nao usa este app: recarrega e o servidor entrega a pagina do laudo.
+  if (user.role === "laudo_viewer") return window.location.reload();
   state.user = user;
   $("#auth").classList.add("hidden");
   $("#operatorInviteAuth").classList.add("hidden");
@@ -5307,7 +5309,10 @@ function renderOperators() {
     `;
     return;
   }
-  const operators = state.operators.map(operatorViewModel);
+  // Login "So laudos" aparece no fim da lista (senha, excluir), mas nao conta no desempenho da equipe.
+  const todos = state.operators.map(operatorViewModel);
+  const operators = todos.filter((operator) => operator.role !== "laudo_viewer");
+  const soLaudos = todos.filter((operator) => operator.role === "laudo_viewer");
   const totals = operators.reduce((acc, operator) => {
     acc.activity += operator.activity;
     acc.logins += operator.logins;
@@ -5437,8 +5442,7 @@ function renderOperators() {
           <span>Ações</span>
           <span>Senha</span>
         </div>
-        ${operators
-          .sort(compareOperatorPerformance)
+        ${[...operators.sort(compareOperatorPerformance), ...soLaudos]
           .map(operatorTableRow)
           .join("")}
       </div>
@@ -5735,7 +5739,7 @@ function operatorTableRow(operator, index) {
       <span>${index + 1}</span>
       <span>
         <strong>${escapeHtml(operator.name)}</strong>
-        <small>${escapeHtml(operator.email)}</small>
+        <small>${escapeHtml(operator.email)}${operator.role === "laudo_viewer" ? " · Só laudos" : ""}</small>
       </span>
       <strong>${escapeHtml(operator.operatorCode || "--")}</strong>
       <span>${operator.logins}</span>
@@ -5752,7 +5756,7 @@ function operatorTableRow(operator, index) {
       <span>${operator.lastActivityAt ? formatDateTime(operator.lastActivityAt) : "Sem atividade"}</span>
       <div class="operator-actions">
         ${isAccountManager() ? `<button type="button" class="ghost" data-edit-operator="${escapeHtml(operator.id)}">Editar</button>` : ""}
-        <button type="button" class="ghost" data-open-operator-permissions="${escapeHtml(operator.id)}">Permissoes</button>
+        ${operator.role === "laudo_viewer" ? "" : `<button type="button" class="ghost" data-open-operator-permissions="${escapeHtml(operator.id)}">Permissoes</button>`}
         ${isAccountManager() ? `<button type="button" class="ghost danger" data-delete-operator="${escapeHtml(operator.id)}">Excluir</button>` : ""}
       </div>
       ${isAccountManager() ? `<form class="operator-password-form">
@@ -6508,7 +6512,7 @@ function setAdminTab(tab) {
 
 function adminOverviewStats() {
   const fetched = state.adminFetched;
-  const owners = (state.adminUsers || []).filter((user) => !["operator", "account_admin"].includes(user.role));
+  const owners = (state.adminUsers || []).filter((user) => !["operator", "account_admin", "laudo_viewer"].includes(user.role));
   const operatorCount = owners.reduce((total, user) => total + (user.operators || []).length, 0);
   const blingConnected = (state.adminBlingIntegrations || []).filter((entry) => entry.integration?.connected && entry.integration?.hasAccessToken).length;
   const blingTotal = (state.adminBlingIntegrations || []).length;
@@ -7384,7 +7388,7 @@ async function handleAdminUsersClick(event) {
   if (!button) return;
   const user = findAdminUser(button.dataset.deleteUser);
   if (!user) return;
-  const deleteMessage = ["operator", "account_admin"].includes(user.role)
+  const deleteMessage = ["operator", "account_admin", "laudo_viewer"].includes(user.role)
     ? `Excluir operador ${user.name}?`
     : `Excluir ${user.name}? Esta acao apaga tambem os lotes deste usuario.`;
   if (!confirm(deleteMessage)) return;

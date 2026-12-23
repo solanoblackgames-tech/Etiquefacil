@@ -8,6 +8,7 @@ import { formatSku, parseNumber, roundMoney } from "./domain.js";
 import { findApprovedProductHistory, findProductHistory, getBlingProducts, summarizeLot } from "./lots.js";
 import { insertRows } from "./pg-bulk.js";
 import { DEFAULT_NCM_BY_CATEGORY } from "./ncm-categories.js";
+import { LAUDO_VIEWER_ROLE } from "./so-laudos.js";
 import { normalizeWmsDeposits } from "./wms-labels.js";
 import { DIAS_RETENCAO_VIDEO, MAX_VIDEOS_POR_LAUDO, TRIAGE_VIDEOS_PURGE_SQL, TRIAGE_VIDEOS_SCHEMA_SQL, extensaoVideo, laudoNaoEncontrado, limiteVideos } from "./triage-videos.js";
 import { triageDiagnosisBlockReason } from "./triage-diagnosis-guard.js";
@@ -266,7 +267,7 @@ export async function writeDb(db) {
   await fs.writeFile(DB_PATH, JSON.stringify(db, null, 2));
 }
 
-export async function createUser({ name, email, password, parentUserId = null }) {
+export async function createUser({ name, email, password, parentUserId = null, soLaudos = false }) {
   await ensureStore();
   const normalizedEmail = email.trim().toLowerCase();
   const owner = parentUserId ? await getUserById(parentUserId) : null;
@@ -276,7 +277,7 @@ export async function createUser({ name, email, password, parentUserId = null })
     tenantId: owner?.tenantId || randomUUID(),
     tenantName: owner?.tenantName || name.trim(),
     parentUserId: owner?.id || null,
-    role: owner ? "operator" : "owner",
+    role: owner ? (soLaudos ? LAUDO_VIEWER_ROLE : "operator") : "owner",
     operatorCode,
     acceptedDeposits: [],
     triageAccess: false,
@@ -318,8 +319,8 @@ export async function createUser({ name, email, password, parentUserId = null })
   return sanitizeUser(user);
 }
 
-export async function createOperator({ ownerUserId, name, email, password }) {
-  return createUser({ name, email, password, parentUserId: ownerUserId });
+export async function createOperator({ ownerUserId, name, email, password, soLaudos = false }) {
+  return createUser({ name, email, password, parentUserId: ownerUserId, soLaudos });
 }
 
 export async function createOperatorInvite({ ownerUserId, tokenHash, expiresAt }) {
@@ -575,13 +576,13 @@ export function sanitizeUser(user) {
 function userCanViewSalePrice(user = {}, role = user.role || (user.parentUserId ? "operator" : "owner")) {
   if (typeof user.viewSalePriceAccess === "boolean") return user.viewSalePriceAccess;
   if (typeof user.view_sale_price_access === "boolean") return user.view_sale_price_access;
-  return !["operator", "account_admin"].includes(role);
+  return !["operator", "account_admin", LAUDO_VIEWER_ROLE].includes(role);
 }
 
 function userCanViewCostPrice(user = {}, role = user.role || (user.parentUserId ? "operator" : "owner")) {
   if (typeof user.viewCostPriceAccess === "boolean") return user.viewCostPriceAccess;
   if (typeof user.view_cost_price_access === "boolean") return user.view_cost_price_access;
-  return !["operator", "account_admin"].includes(role);
+  return !["operator", "account_admin", LAUDO_VIEWER_ROLE].includes(role);
 }
 
 export async function updateOperatorAccountAdmin({ ownerUserId, operatorUserId, accountAdminAccess }) {
