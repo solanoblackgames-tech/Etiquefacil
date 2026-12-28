@@ -630,7 +630,7 @@ test("Bling stock balance sync reduces stock when target is below current balanc
 
   try {
     const result = await syncBlingStockBalances({
-      integration: { accessToken: "token" },
+      integration: { accessToken: "stock-balance-down" },
       depositoName: "Geral",
       observacao: "Entrada automatica pendente por bipagem RZ 228L-1008-001",
       items: [
@@ -674,7 +674,7 @@ test("Bling stock balance sync adds only the missing quantity for balance correc
 
   try {
     const result = await syncBlingStockBalances({
-      integration: { accessToken: "token" },
+      integration: { accessToken: "stock-balance-up" },
       depositoName: "Geral",
       observacao: "Entrada automatica pendente por bipagem RZ BRS2406L-1013-001",
       items: [
