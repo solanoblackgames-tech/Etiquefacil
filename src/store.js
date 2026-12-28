@@ -32,7 +32,7 @@ import {
 } from "./wms-units.js";
 import { computeCatalogReviewSignals } from "./catalog-review.js";
 import { isBlingRateLimitFailure } from "./bling-rate-limit.js";
-import { BLING_AUTHORIZATION_ERROR_PATTERN, isBlingAuthorizationFailure, withBlingAuthorizationFailure } from "./bling-connection-status.js";
+import { BLING_AUTHORIZATION_ERROR_PATTERN, isBlingAuthorizationFailure, isBlingAuthorizationNeeded, withBlingAuthorizationFailure } from "./bling-connection-status.js";
 
 const { Pool } = pg;
 
@@ -5478,7 +5478,7 @@ export async function listWmsStock(userId, { depositName = "", search = "" } = {
         const job = jobByUnit.get(unit.id);
         if (job) {
           const interrupted = job.status === "sending" && Date.now() - Date.parse(job.updatedAt) > 5 * 60_000;
-          unit.blingEntry = { status: interrupted ? "needs_review" : job.status.replace(/^wms_/, ""), error: job.errorMessage };
+          unit.blingEntry = { status: interrupted ? "needs_review" : job.status.replace(/^wms_/, ""), error: job.errorMessage, needsAuthorization: isBlingAuthorizationNeeded(job.errorMessage) };
         }
       }
     }
@@ -5642,14 +5642,17 @@ export async function registerWmsInventory({ userId, depositName, location, code
 }
 
 // Reconsulta no Bling os SKUs guardados como pendentes (nao cadastrados ou sem resposta do Bling)
-// e tira a marca dos que ja foram cadastrados. As consultas ficam fora da transacao.
+// e tira a marca dos que ja foram cadastrados. Entradas do WMS paradas voltam para a fila quando o SKU
+// existe no Bling. As consultas ficam fora da transacao.
 export async function revalidateWmsPendingSkus({ userId, depositName = "", lookupProduct, maxSkus = 100 }) {
   const deposit = String(depositName || "").trim();
   const isPending = (unit) => unit.blingValidated === false && unit.sku && (!deposit || unit.depositName === deposit);
   const pendingSkus = await runWmsOperation(userId, async (state) => ({
     result: [...new Set(state.units.filter(isPending).map((unit) => unit.sku))]
   }), { readOnly: true });
-  const skus = pendingSkus.slice(0, maxSkus);
+  const stoppedEntries = await listStoppedWmsBlingEntries(userId, deposit);
+  const waitingSkus = [...new Set([...pendingSkus, ...stoppedEntries.map((job) => job.sku)])];
+  const skus = waitingSkus.slice(0, maxSkus);
   const found = new Set();
   const failed = [];
   for (const sku of skus) {
@@ -5666,14 +5669,43 @@ export async function revalidateWmsPendingSkus({ userId, depositName = "", looku
       .map((unit) => ({ ...unit, blingValidated: true, updatedAt: now }));
     return { changes: { units: { update: units } }, result: units.length };
   }) : 0;
+  const entriesResumed = await resumeStoppedWmsBlingEntries(stoppedEntries.filter((job) => found.has(job.sku)).map((job) => job.id));
   return {
     checked: skus.length,
     registered: [...found],
     stillPending: skus.filter((sku) => !found.has(sku) && !failed.includes(sku)),
     failed,
     unitsUpdated,
-    truncated: pendingSkus.length > skus.length
+    entriesResumed,
+    truncated: waitingSkus.length > skus.length
   };
+}
+
+async function listStoppedWmsBlingEntries(userId, deposit) {
+  const jobs = hasPostgres()
+    ? (await query("select * from bling_sync_jobs where user_id = $1 and type = $2 and status = 'wms_stopped'", [userId, WMS_BLING_ENTRY_JOB])).rows.map(blingSyncJobFromRow)
+    : ((await readDb()).blingSyncJobs || []).filter((job) => job.userId === userId && job.type === WMS_BLING_ENTRY_JOB && job.status === "wms_stopped");
+  return jobs.filter((job) => job.sku && (!deposit || normalizeText(job.payload?.depositName) === normalizeText(deposit)));
+}
+
+async function resumeStoppedWmsBlingEntries(jobIds) {
+  if (!jobIds.length) return 0;
+  const now = new Date().toISOString();
+  if (hasPostgres()) {
+    const result = await query(
+      `update bling_sync_jobs set status = 'wms_pending', attempts = 0, next_run_at = $2, updated_at = $2
+       where id = any($1::text[]) and type = 'wms_inventory_entry' and status = 'wms_stopped' returning id`,
+      [jobIds, now]
+    );
+    return result.rows.length;
+  }
+  return serializeLocalWmsWrite(async () => {
+    const db = await readDb();
+    const jobs = db.blingSyncJobs.filter((job) => jobIds.includes(job.id) && job.type === WMS_BLING_ENTRY_JOB && job.status === "wms_stopped");
+    for (const job of jobs) Object.assign(job, { status: "wms_pending", attempts: 0, nextRunAt: now, updatedAt: now });
+    await writeDb(db);
+    return jobs.length;
+  });
 }
 
 // Reenderecar: move unidades de uma posicao para outra (laudo especifico ou N unidades do SKU).

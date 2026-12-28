@@ -30,6 +30,7 @@ import {
   blingCategoryMappingKey,
   deleteBlingProductBySku,
   createBlingAuctionKit,
+  forgetBlingDeposits,
   listBlingDeposits,
   listBlingProductCategories,
   listBlingSalesOrdersForStore,
@@ -58,7 +59,6 @@ import { buildManualTvSales, createTvSalesSync } from "./tv-sales.js";
 import { BLING_STOCK_TRANSFER_HEADERS, buildBlingCsv, buildBlingStockEntryCsv, buildBlingStockTransferRows, importSpecialistWorkbook, importUnifiedLotWorkbook, parseNumber, roundMoney } from "./domain.js";
 import { getBlingTokenRateLimiter } from "./bling-rate-limit.js";
 import { isBlingAuthorizationFailure, withBlingAuthorizationFailure } from "./bling-connection-status.js";
-import { createBlingDepositsCache } from "./bling-deposits-cache.js";
 import { buildRuntimeConfig } from "./config.js";
 import { createSender, initGlobalview } from "./globalview.js";
 import { clientErrorRoute, noteApiError, observeApi, processHandlers, rememberSessionUser } from "./globalview-express.js";
@@ -1348,17 +1348,16 @@ app.post("/api/operator-invites/:token/accept", async (req, res) => {
   }
 });
 
-const blingDepositsCache = createBlingDepositsCache();
-
 app.get("/api/bling/deposits", requireAuth, requireTransferOrTriageAccess, async (req, res) => {
   try {
     const userId = workspaceUserId(req);
     const account = normalizeBlingAccount(req.query.account);
     const integration = await getRequiredBlingAccountCredentials(userId, account);
-    const deposits = await blingDepositsCache.get(userId, account, () => listBlingDeposits({
+    const deposits = await listBlingDeposits({
       integration,
-      saveIntegration: blingAccountSaver(userId, account)
-    }), { refresh: req.query.refresh === "1" });
+      saveIntegration: blingAccountSaver(userId, account),
+      refresh: req.query.refresh === "1"
+    });
     res.json({ deposits });
   } catch (error) {
     if (isBlingAuthorizationFailure(error.message)) error.code = BLING_AUTHORIZATION_REQUIRED;
@@ -1490,7 +1489,7 @@ app.post("/api/wms/revalidate-bling", requireAuth, requireTransferViewOrAcceptan
     const depositName = String(req.body?.depositName || "").trim();
     const settings = await getUserTriageTransferSettings(userId);
     const deposits = depositName ? [depositName] : (settings.wmsDeposits || []).map((deposit) => deposit.depositName).filter(Boolean);
-    const summary = { checked: 0, registered: [], stillPending: [], failed: [], unitsUpdated: 0, truncated: false };
+    const summary = { checked: 0, registered: [], stillPending: [], failed: [], unitsUpdated: 0, entriesResumed: 0, truncated: false };
     for (const name of deposits) {
       const lookupProduct = await wmsBlingProductLookup(userId, name);
       const result = await revalidateWmsPendingSkus({ userId, depositName: name, lookupProduct });
@@ -1499,8 +1498,10 @@ app.post("/api/wms/revalidate-bling", requireAuth, requireTransferViewOrAcceptan
       summary.stillPending.push(...result.stillPending);
       summary.failed.push(...result.failed);
       summary.unitsUpdated += result.unitsUpdated;
+      summary.entriesResumed += result.entriesResumed;
       summary.truncated ||= result.truncated;
     }
+    if (summary.entriesResumed) scheduleBlingSyncQueue();
     res.json(summary);
   } catch (error) {
     sendError(res, error);
@@ -2244,13 +2245,13 @@ async function handleBlingOAuthCallback(req, res, redirectUri) {
     };
     if (account === BLING_PRIMARY_ACCOUNT) {
       await saveUserBlingIntegration(userId, credentials);
-      blingDepositsCache.forget(userId, account);
+      forgetBlingDeposits(userId, account);
       await resumeUserBlingSyncJobs(userId);
       scheduleBlingSyncQueue();
     } else {
       const company = await assertDistinctBlingCompany(userId, credentials);
       await saveBlingAccountIntegration(userId, account, { ...credentials, companyId: company?.id || "", companyName: company?.name || "" });
-      blingDepositsCache.forget(userId, account);
+      forgetBlingDeposits(userId, account);
       await resumeUserBlingSyncJobs(userId, { account });
       scheduleBlingSyncQueue();
     }
