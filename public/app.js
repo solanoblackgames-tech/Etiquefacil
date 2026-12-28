@@ -8899,7 +8899,7 @@ function renderWmsStock() {
               <td class="num">${Number(row.reserved || 0) + Number(row.picked || 0)}</td>
               <td class="wms-stock-laudos">${row.laudos.length ? row.laudos.map((code) => {
                 const entry = blingEntryByLaudo.get(code);
-                return `<span>${escapeHtml(code)}${entry ? ` <small title="${escapeHtml(entry.error || "")}">${escapeHtml(wmsBlingEntryLabel(entry.status))}</small>` : ""}</span>`;
+                return `<span>${escapeHtml(code)}${entry ? ` <small title="${escapeHtml(entry.error || "")}">${escapeHtml(wmsBlingEntryLabel(entry.status, entry))}</small>` : ""}</span>`;
               }).join("") : '<span class="muted">-</span>'}</td>
               <td>${[
                 row.withoutLaudo ? `<span class="badge excess">${row.withoutLaudo} sem laudo</span>` : "",
@@ -8914,15 +8914,22 @@ function renderWmsStock() {
   if (state.wmsCompare) renderWmsCompare();
 }
 
-function wmsBlingEntryLabel(status) {
+function wmsBlingEntryLabel(status, entry = {}) {
+  if (status === "stopped") return `Envio ao Bling parado · ${stoppedWmsEntryReason(entry)}`;
   return {
     pending: "Bling na fila",
     sending: "Bling enviando",
     sent: "Entrada no Bling confirmada",
     failed: "Falha no Bling · nova tentativa na fila",
-    stopped: "Envio ao Bling parado · autorize o Bling de novo em Perfil",
     needs_review: "Conferir entrada no Bling"
   }[status] || "";
+}
+
+function stoppedWmsEntryReason({ error = "", needsAuthorization = false }) {
+  if (needsAuthorization) return "autorize o Bling de novo em Perfil";
+  const reason = String(error || "").trim().replace(/\.$/, "");
+  const fix = /sem cadastro ativo no Bling/i.test(reason) ? "Cadastre o SKU no Bling" : "Corrija o motivo";
+  return `${reason ? `${reason}. ` : ""}${fix} e clique em Revalidar pendentes no Bling`;
 }
 
 function openWmsStockPanel(panel) {
@@ -9214,6 +9221,7 @@ async function revalidateWmsPendingSkus(button) {
   try {
     const result = await api("/api/wms/revalidate-bling", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ depositName }) });
     const parts = [`${result.registered.length} SKU(s) ja cadastrado(s) no Bling`];
+    if (result.entriesResumed) parts.push(`${result.entriesResumed} entrada(s) parada(s) de volta na fila do Bling`);
     if (result.stillPending.length) parts.push(`ainda sem cadastro: ${result.stillPending.join(", ")}`);
     if (result.failed.length) parts.push(`sem resposta do Bling: ${result.failed.join(", ")}`);
     showWmsStockMessage(result.checked ? `${parts.join(" · ")}.${result.truncated ? " Rode de novo para conferir o restante." : ""}` : "Nenhum SKU pendente no Bling.", true);
