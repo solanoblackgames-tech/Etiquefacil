@@ -3844,6 +3844,7 @@ export async function enqueueBlingSyncJob({
                 '{item,qtdConferida}',
                 to_jsonb(coalesce((bling_sync_jobs.payload #>> '{item,qtdConferida}')::numeric, 0) + coalesce((excluded.payload #>> '{item,qtdConferida}')::numeric, 0))
               )
+            when excluded.type = 'stock_transfer' and ${startedTransferSql("bling_sync_jobs.payload")} then bling_sync_jobs.payload
             else excluded.payload
           end,
           error_message = excluded.error_message,
@@ -3874,7 +3875,10 @@ export async function enqueueBlingSyncJob({
   if (index >= 0) {
     const payload = isStockMovementJob(normalized.type)
       ? mergeStockMovementPayload(db.blingSyncJobs[index].payload, normalized.payload)
-      : normalized.payload;
+      // transferencia pela metade: mantem a lista e o andamento, senao a fila moveria tudo de novo
+      : normalized.type === "stock_transfer" && isStartedTransfer(db.blingSyncJobs[index].payload)
+        ? db.blingSyncJobs[index].payload
+        : normalized.payload;
     db.blingSyncJobs[index] = {
       ...db.blingSyncJobs[index],
       ...normalized,
@@ -4263,7 +4267,51 @@ export async function resumeUserBlingSyncJobs(userId, { account = BLING_PRIMARY_
   return { resumed: jobs.length };
 }
 
-export async function markBlingSyncJobFailed(jobId, errorMessage = "") {
+// Andamento de uma transferencia da fila, gravado antes de cada movimento no Bling (ver syncBlingStockTransfers).
+export async function saveStockTransferProgress(jobId, progresso) {
+  await ensureStore();
+  if (hasPostgres()) {
+    const result = await query(
+      `update bling_sync_jobs set payload = jsonb_set(payload, '{progresso}', $2::jsonb), updated_at = now()
+       where id = $1 and type = 'stock_transfer' returning id`,
+      [jobId, JSON.stringify(progresso)]
+    );
+    if (!result.rows.length) throw new Error("Transferencia nao encontrada na fila do Bling.");
+    return;
+  }
+  const db = await readDb();
+  const job = (db.blingSyncJobs || []).find((item) => item.id === jobId && item.type === "stock_transfer");
+  if (!job) throw new Error("Transferencia nao encontrada na fila do Bling.");
+  job.payload = { ...job.payload, progresso };
+  job.updatedAt = new Date().toISOString();
+  await writeDb(db);
+}
+
+// Existe na fila um envio deste agrupamento que ja comecou a mover estoque no Bling?
+export async function hasStartedStockTransfer(transferLotId) {
+  await ensureStore();
+  if (hasPostgres()) {
+    const result = await query(
+      `select 1 from bling_sync_jobs where type = 'stock_transfer' and payload->>'transferLotId' = $1 and ${startedTransferSql("payload")} limit 1`,
+      [transferLotId]
+    );
+    return result.rows.length > 0;
+  }
+  const db = await readDb();
+  return (db.blingSyncJobs || []).some((job) => job.type === "stock_transfer" && job.payload?.transferLotId === transferLotId && isStartedTransfer(job.payload));
+}
+
+// Ja mexeu no estoque (ou pode ter mexido, quando ficou "enviando" sem resposta).
+function isStartedTransfer(payload = {}) {
+  return Number(payload?.progresso?.feitos || 0) > 0 || Boolean(payload?.progresso?.enviando);
+}
+
+function startedTransferSql(payload) {
+  return `(coalesce((${payload} #>> '{progresso,feitos}')::int, 0) > 0 or coalesce((${payload} #>> '{progresso,enviando}')::boolean, false))`;
+}
+
+// stop: para o item na primeira falha (movimento sem confirmacao precisa de conferencia, nao de nova tentativa).
+export async function markBlingSyncJobFailed(jobId, errorMessage = "", { stop = false } = {}) {
   await ensureStore();
   const now = new Date();
   if (hasPostgres()) {
@@ -4282,7 +4330,7 @@ export async function markBlingSyncJobFailed(jobId, errorMessage = "") {
         where id = $1
         returning *
       `,
-      [jobId, failure.attempts, String(errorMessage || "").slice(0, 500), failure.nextRunAt, now.toISOString(), failure.stopped ? "stopped" : "failed"]
+      [jobId, failure.attempts, String(errorMessage || "").slice(0, 500), failure.nextRunAt, now.toISOString(), stop || failure.stopped ? "stopped" : "failed"]
     );
     const updated = blingSyncJobFromRow(result.rows[0]);
     if (updated.lotId) await setProductBlingAlert(updated.userId, updated.lotId, updated.productId, blingQueueAlertMessage(updated));
@@ -4293,7 +4341,7 @@ export async function markBlingSyncJobFailed(jobId, errorMessage = "") {
   const job = (db.blingSyncJobs || []).find((item) => item.id === jobId);
   if (!job) return { ok: false };
   const failure = blingJobFailure(job.attempts, errorMessage, now);
-  job.status = failure.stopped ? "stopped" : "failed";
+  job.status = stop || failure.stopped ? "stopped" : "failed";
   job.attempts = failure.attempts;
   job.errorMessage = String(errorMessage || "").slice(0, 500);
   job.nextRunAt = failure.nextRunAt;

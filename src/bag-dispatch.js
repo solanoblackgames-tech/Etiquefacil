@@ -7,7 +7,12 @@ export async function syncTransferLotToBling({ userId, lot, user }, deps) {
   const { getRequiredBlingCredentials, syncBlingStockTransfers, saveIntegration, markTransferLotSynced,
     enqueueStockTransferSync, transferItemsForBling } = deps;
   const observacao = `Transferencia Etiquefacil ${lot.name}`;
+  // Envio pela metade na fila: mandar tudo de novo por aqui moveria em dobro o que ja foi.
+  if (await deps.hasStartedStockTransfer?.(lot.id)) {
+    return { status: 409, body: { ok: false, error: "Parte deste agrupamento ja foi enviada ao Bling e o restante esta na fila. Nao envie de novo." } };
+  }
   let blingDone = false;
+  let progresso = null;
   try {
     if (!lot.items.length) throw new Error("Nenhum item bipado nesta estrutura.");
     const items = transferItemsForBling(lot, { requireReceived: true });
@@ -19,7 +24,8 @@ export async function syncTransferLotToBling({ userId, lot, user }, deps) {
       depositoOrigemName: lot.depositoOrigem,
       depositoDestinoName: lot.depositoDestino,
       observacao,
-      saveIntegration: (payload) => saveIntegration(userId, payload)
+      saveIntegration: (payload) => saveIntegration(userId, payload),
+      saveProgress: async (atual) => { progresso = atual; }
     });
     blingDone = true;
     const synced = await markTransferLotSynced(userId, lot.id);
@@ -38,7 +44,7 @@ export async function syncTransferLotToBling({ userId, lot, user }, deps) {
     try {
       const items = transferItemsForBling(lot, { requireReceived: true });
       if (items.length) {
-        await enqueueStockTransferSync({ userId, lot, items, observacao, errorMessage: error.message, markLotSynced: true, actorUserId: operatorActorId(user) });
+        await enqueueStockTransferSync({ userId, lot, items, observacao, errorMessage: error.message, markLotSynced: true, actorUserId: operatorActorId(user), ...(progresso ? { progresso } : {}) });
         return {
           status: 202,
           body: {
@@ -188,7 +194,9 @@ export async function runStockTransferJob({ job, integration }, deps) {
     depositoOrigemName: payload.depositoOrigemName,
     depositoDestinoName: payload.depositoDestinoName,
     observacao: payload.observacao || "Transferencia pendente da fila Etiquefacil",
-    saveIntegration: (data) => deps.saveIntegration(job.userId, data)
+    saveIntegration: (data) => deps.saveIntegration(job.userId, data),
+    progresso: payload.progresso || null,
+    ...(deps.saveStockTransferProgress ? { saveProgress: (progresso) => deps.saveStockTransferProgress(job.id, progresso) } : {})
   });
   if (!payload.transferLotId || !payload.markLotSynced) return;
   // Daqui em diante o Bling ja moveu: falha ao marcar ou registrar so loga; o job conta como concluido

@@ -663,7 +663,19 @@ export async function deleteBlingProductBySku({ integration, sku, saveIntegratio
   return { status: "deleted", sku, blingProductId: product.id };
 }
 
-export async function syncBlingStockTransfers({ integration, items, depositoOrigemName, depositoDestinoName, observacao, saveIntegration }) {
+// Movimento enviado ao Bling sem resposta clara: pode ter sido registrado. Repetir sozinho poderia mover em dobro.
+export class BlingTransferUnconfirmedError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "BlingTransferUnconfirmedError";
+  }
+}
+
+// progresso = { feitos, enviando }: cada item sao 2 movimentos (saida e entrada), na ordem de items.
+// Com saveProgress, o andamento e gravado antes de cada movimento; numa nova tentativa so vai o que falta.
+export async function syncBlingStockTransfers({ integration, items, depositoOrigemName, depositoDestinoName, observacao, saveIntegration, progresso = null, saveProgress = null }) {
+  let feitos = Number(progresso?.feitos || 0);
+  if (progresso?.enviando) throw unconfirmedTransfer(items, feitos);
   const client = new BlingApiClient(integration, saveIntegration);
   const origem = await client.findDepositByDescription(depositoOrigemName);
   if (!origem?.id) throw new Error(`Deposito Bling de origem nao encontrado: ${depositoOrigemName}`);
@@ -681,7 +693,7 @@ export async function syncBlingStockTransfers({ integration, items, depositoOrig
   }
 
   const results = [];
-  for (const item of items) {
+  for (const [index, item] of items.entries()) {
     const product = productsBySku.get(item.sku);
     const payloads = buildBlingStockTransferPayload(item, {
       productId: product.id,
@@ -689,10 +701,27 @@ export async function syncBlingStockTransfers({ integration, items, depositoOrig
       depositoDestinoId: destino.id,
       observacao
     });
-    const saida = await client.createStockEntry(payloads.saida);
-    const entrada = await client.createStockEntry(payloads.entrada);
-    results.push({ sku: item.sku, status: "transferred", blingProductId: product.id, response: { saida, entrada } });
+    const response = {};
+    for (const [offset, movimento] of ["saida", "entrada"].entries()) {
+      const passo = index * 2 + offset;
+      if (passo < feitos) continue;
+      // renova o token antes de marcar o envio: falha aqui ainda nao tocou no estoque
+      await client.refreshTokenIfNeeded();
+      await saveProgress?.({ feitos: passo, enviando: true });
+      try {
+        response[movimento] = await client.createStockEntry(payloads[movimento]);
+      } catch (error) {
+        if (!saveProgress) throw error;
+        // 429 e recusa: o Bling (ou o proprio limitador) nao registrou o movimento
+        if (!isRejectedBlingStockEntry(error) && error?.status !== 429) throw unconfirmedTransfer(items, passo, error);
+        await saveProgress({ feitos: passo, enviando: false });
+        throw error;
+      }
+      feitos = passo + 1;
+    }
+    results.push({ sku: item.sku, status: "transferred", blingProductId: product.id, response });
   }
+  await saveProgress?.({ feitos, enviando: false });
 
   return {
     ...summarizeSync(results),
@@ -700,6 +729,15 @@ export async function syncBlingStockTransfers({ integration, items, depositoOrig
     depositoOrigem: { id: origem.id, descricao: origem.descricao || depositoOrigemName },
     depositoDestino: { id: destino.id, descricao: destino.descricao || depositoDestinoName }
   };
+}
+
+function unconfirmedTransfer(items, passo, error = null) {
+  const item = items[Math.floor(passo / 2)];
+  const movimento = passo % 2 ? "entrada no destino" : "saida da origem";
+  const motivo = error?.message ? ` (${error.message})` : "";
+  return new BlingTransferUnconfirmedError(
+    `O Bling nao confirmou a ${movimento} do SKU ${item?.sku || "?"}${motivo}. Confira esse movimento no Bling antes de reenviar; os itens anteriores ja foram movidos.`
+  );
 }
 
 export async function updateBlingProductFromTriage({ integration, item, saveIntegration }) {
