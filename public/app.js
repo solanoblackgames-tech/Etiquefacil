@@ -90,6 +90,8 @@ const state = {
   operatorInviteToken: null,
   pendingScan: false,
   scanQueue: [],
+  autoPalletLotId: "",
+  countedScans: new Map(),
   pendingDecrement: false,
   labelProduct: null,
   labelMeta: null,
@@ -10445,9 +10447,11 @@ function renderLotPreview(lot) {
           ${canManage ? `<button type="button" class="ghost" id="toggleLotAuctionButton">${lot.leilao ? "Desmarcar leilao" : "Marcar como leilao"}</button>` : ""}
           ${lot.leilao ? `<button type="button" class="ghost" id="auctionReportButton">Relatorio do leilao</button>` : ""}
           ${canManage ? `<button type="button" class="ghost" id="toggleLotOperatorVisibilityButton">${lot.ocultoOperadores ? "Mostrar aos operadores" : "Ocultar dos operadores"}</button>` : ""}
+          ${canManage && (lot.products || []).some((product) => (product.origem || "planilha") === "planilha") ? `<button type="button" class="ghost" id="toggleLotAutoPalletButton">${lot.baixaAutomaticaPallet ? "Desligar baixa automatica" : "Ligar baixa automatica"}</button>` : ""}
           <button type="button" id="openLotButton">Abrir lote</button>
         </div>
       </div>
+      ${canManage && lot.baixaAutomaticaPallet ? '<p class="message">Baixa automatica ligada: a bipagem conta no pallet da planilha que ainda espera a peca, e o mesmo codigo so conta de novo depois de 10 segundos.</p>' : ""}
       ${canManage && lot.ocultoOperadores ? '<p class="message hidden-lot-note">Lote oculto: operadores nao veem este lote e nao conseguem fazer entradas nele.</p>' : ""}
       ${canManage ? bulkLotEditorMarkup(lot, { includeDescription: true }) : ""}
       <p id="downloadMessage" class="message"></p>
@@ -10476,6 +10480,7 @@ function renderLotPreview(lot) {
   $("#openLotButton").addEventListener("click", () => selectLot(lot.id));
   $("#toggleLotAuctionButton")?.addEventListener("click", (event) => toggleLotAuction(lot, event.currentTarget));
   $("#auctionReportButton")?.addEventListener("click", (event) => downloadAuctionReport(lot, event.currentTarget));
+  $("#toggleLotAutoPalletButton")?.addEventListener("click", (event) => toggleLotAutoPallet(lot, event.currentTarget));
   $("#toggleLotOperatorVisibilityButton")?.addEventListener("click", (event) => toggleLotOperatorVisibility(lot, event.currentTarget));
   bindBulkLotEditor(lot, detail);
   if (lot.classMode) refreshPrivateClasses(detail, lot);
@@ -10554,6 +10559,29 @@ async function toggleLotOperatorVisibility(lot, button) {
       body: JSON.stringify({ ocultoOperadores: !lot.ocultoOperadores })
     });
     state.lots = state.lots.map((item) => (item.id === lot.id ? { ...item, ocultoOperadores: response.lot.ocultoOperadores } : item));
+    renderLots();
+    if (state.previewLotId === lot.id) renderLotPreview(response.lot);
+  } catch (error) {
+    const message = $("#downloadMessage");
+    if (message) {
+      message.style.color = "";
+      message.textContent = error.message;
+    } else {
+      alert(error.message);
+    }
+    if (button) button.disabled = false;
+  }
+}
+
+async function toggleLotAutoPallet(lot, button) {
+  if (button) button.disabled = true;
+  try {
+    const response = await api(`/api/lots/${encodeURIComponent(lot.id)}/auto-pallet`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ baixaAutomaticaPallet: !lot.baixaAutomaticaPallet })
+    });
+    state.lots = state.lots.map((item) => (item.id === lot.id ? { ...item, baixaAutomaticaPallet: response.lot.baixaAutomaticaPallet } : item));
     renderLots();
     if (state.previewLotId === lot.id) renderLotPreview(response.lot);
   } catch (error) {
@@ -11198,6 +11226,7 @@ function renderNoSheetScanPage(lot, codigoRz) {
 function renderScanPage(lot, codigoRz, { lastCodigoMl = "" } = {}) {
   state.selectedLotId = lot.id;
   state.selectedRz = codigoRz;
+  state.autoPalletLotId = lot.baixaAutomaticaPallet ? lot.id : "";
   ensureActiveDiverseSkuReservation(lot.id);
   const rz = lot.rzs.find((item) => item.codigoRz === codigoRz);
   const detail = $("#lotDetail");
@@ -11512,18 +11541,26 @@ function showOtherPalletScanFeedback(lotId, codigoRz, codigoMl, suggestedRzs = [
   );
 }
 
-async function scanCurrent(lotId, codigoRz, codigoMlFromButton = "", { triggerButton = null, stayOnRz = "" } = {}) {
+async function scanCurrent(lotId, codigoRz, codigoMlFromButton = "", { triggerButton = null, stayOnRz = "", confirmarExcedente = false } = {}) {
   const input = $("#scanInput");
   if (!input && !codigoMlFromButton) return;
   const codigoMl = normalizeCodigoMl(codigoMlFromButton || input?.value);
   if (input && !codigoMlFromButton) input.value = "";
   if (!codigoMl) return;
+  if (!codigoMlFromButton) {
+    const wait = repeatedScanWaitSeconds(lotId, codigoMl);
+    if (wait) {
+      setScanFeedback(`Bipagem repetida, não contei. Se for outra peça igual, bipe de novo em ${wait} s.`, "warning", { sound: true });
+      return;
+    }
+  }
   // O leitor pode bipar de novo antes da resposta: enfileira em vez de descartar.
   if (state.pendingScan) {
-    state.scanQueue.push({ lotId, codigoRz, codigoMl, stayOnRz });
+    state.scanQueue.push({ lotId, codigoRz, codigoMl, stayOnRz, confirmarExcedente });
     return;
   }
 
+  let counted = false;
   try {
     state.pendingScan = true;
     hideScannedProductPopup();
@@ -11533,14 +11570,18 @@ async function scanCurrent(lotId, codigoRz, codigoMlFromButton = "", { triggerBu
     const response = await api(`/api/lots/${lotId}/rz/${encodeURIComponent(codigoRz)}/scan`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ codigoMl, autoStockEntry: true })
+      body: JSON.stringify({ codigoMl, autoStockEntry: true, palletAutomatico: true, ...(confirmarExcedente ? { confirmarExcedente: true } : {}) })
     });
+    counted = ["ok", "excedente"].includes(response.scan.status);
+    // Baixa automatica ligada ou desligada com a tela aberta: a pausa acompanha.
+    if (response.lot) state.autoPalletLotId = response.lot.baixaAutomaticaPallet ? lotId : "";
     const message = $("#scanMessage");
     if (["desconhecido", "historico"].includes(response.scan.status)) {
       const linked = await offerLinkScannedCode(lotId, codigoRz, codigoMl, response.lot);
       if (linked === "linked") {
         // Conta a peca pela bipagem normal (entrada no Bling, etiqueta), agora caindo na linha.
         state.scanQueue.unshift({ lotId, codigoRz, codigoMl, stayOnRz });
+        counted = true;
         return;
       }
       if (linked === "cancelled") return;
@@ -11562,7 +11603,14 @@ async function scanCurrent(lotId, codigoRz, codigoMlFromButton = "", { triggerBu
       $("#confirmExternal").addEventListener("click", () => createExternalExcess(lotId, codigoRz, codigoMl));
     } else if (response.scan.status === "outro_rz") {
       showOtherPalletScanFeedback(lotId, codigoRz, codigoMl, response.scan.suggestedRzs);
+    } else if (response.scan.status === "confirmar_excedente") {
+      showConfirmExcessScanFeedback(lotId, codigoRz, codigoMl, response.scan.palletFechado);
     } else {
+      // Baixa automatica em outro pallet: igual ao "Bipar la", a tela fica no pallet do operador.
+      if (response.scan.palletAberto) {
+        stayOnRz ||= codigoRz;
+        codigoRz = response.scan.codigoRz;
+      }
       const scannedProduct = findScannedProduct(response.lot, codigoRz, codigoMl);
       // "Bipar la": a peca conta no pallet da planilha, mas a tela fica no pallet do operador.
       if (!stayOnRz && !updateRenderedScanPage(response.lot, codigoRz, { lastCodigoMl: codigoMl })) {
@@ -11570,23 +11618,25 @@ async function scanCurrent(lotId, codigoRz, codigoMlFromButton = "", { triggerBu
       }
       const isExcess = response.scan.status === "excedente";
       const registered = stayOnRz ? `Bipagem registrada no pallet ${codigoRz}.` : "Bipagem registrada.";
-      setScanFeedback(isExcess ? "Quantidade excedente registrada." : registered, isExcess ? "warning" : "success", { sound: true });
+      const doneText = stayOnRz ? registered.slice(0, -1) : "Bipagem registrada";
+      setScanFeedback(isExcess ? (stayOnRz ? `Quantidade excedente registrada no pallet ${codigoRz}.` : "Quantidade excedente registrada.") : registered, isExcess ? "warning" : "success", { sound: true });
       const render = !stayOnRz;
       if (scannedProduct && state.labelOptions.autoPrint) {
         await printProductLabel(scannedProduct, {
           lotId,
           autoPrint: true,
           meta: labelMeta(response.scan.createdAt),
-          afterPrint: () => handleScanStockEntrySync(lotId, codigoRz, codigoMl, response, { printed: true, render })
+          afterPrint: () => handleScanStockEntrySync(lotId, codigoRz, codigoMl, response, { printed: true, render, doneText })
         });
       } else if (scannedProduct) {
-        showScannedProductPopup(scannedProduct, { lot: response.lot, codigoRz, isExcess });
-        await handleScanStockEntrySync(lotId, codigoRz, codigoMl, response, { render });
+        showScannedProductPopup(scannedProduct, { lot: response.lot, codigoRz, isExcess, creditedRz: stayOnRz ? codigoRz : "" });
+        await handleScanStockEntrySync(lotId, codigoRz, codigoMl, response, { render, doneText });
       }
     }
   } catch (error) {
     if (!setScanFeedback(error.message, "error", { sound: true })) alert(error.message);
   } finally {
+    if (!counted) releaseRepeatedScan(lotId, codigoMl);
     state.pendingScan = false;
     const scanButton = $("#scanButton");
     if (scanButton) scanButton.disabled = false;
@@ -11600,7 +11650,44 @@ function processNextQueuedScan() {
   // Descarta bipagens enfileiradas de outro Pallet/lote (o operador saiu da tela).
   state.scanQueue = state.scanQueue.filter((scan) => scan.lotId === state.selectedLotId && (scan.stayOnRz || scan.codigoRz) === state.selectedRz);
   const next = state.scanQueue.shift();
-  if (next) scanCurrent(next.lotId, next.codigoRz, next.codigoMl, { stayOnRz: next.stayOnRz || "" });
+  if (next) scanCurrent(next.lotId, next.codigoRz, next.codigoMl, { stayOnRz: next.stayOnRz || "", confirmarExcedente: Boolean(next.confirmarExcedente) });
+}
+
+// Lote com baixa automatica: o leitor (ou o operador) pode mandar a mesma TV duas vezes, e a segunda
+// ocuparia a vaga de outro pallet. O mesmo codigo so conta de novo depois da pausa; outro codigo conta na hora.
+// Vale a hora do bipe, nao a da resposta: a fila e a janela da etiqueta podem demorar mais que a pausa.
+const REPEATED_SCAN_PAUSE_MS = 10000;
+
+function repeatedScanWaitSeconds(lotId, codigoMl, now = Date.now()) {
+  if (state.autoPalletLotId !== lotId) return 0;
+  const key = `${lotId}|${codigoMl}`;
+  const last = state.countedScans.get(key);
+  if (last !== undefined && now - last < REPEATED_SCAN_PAUSE_MS) return Math.ceil((REPEATED_SCAN_PAUSE_MS - (now - last)) / 1000);
+  state.countedScans.set(key, now);
+  return 0;
+}
+
+// Bipagem que nao contou (erro, desconhecido, aguardando confirmacao): pode bipar de novo sem esperar.
+function releaseRepeatedScan(lotId, codigoMl) {
+  state.countedScans?.delete(`${lotId}|${codigoMl}`);
+}
+
+// Todas as pecas desse codigo ja foram conferidas no lote: so vira excedente se o operador confirmar.
+function showConfirmExcessScanFeedback(lotId, codigoRz, codigoMl, palletFechado = "") {
+  if (palletFechado) {
+    setScanFeedback(`Esta peça é do pallet ${palletFechado}, que está fechado. Nada foi contado. Chame o encarregado.`, "error", { sound: true });
+    return;
+  }
+  const text = "Todas as peças deste código já foram conferidas no lote. Nada foi contado.";
+  const message = setScanFeedback(text, "warning", { sound: true });
+  if (!message) return;
+  message.innerHTML = `
+    ${escapeHtml(text)}
+    <button type="button" id="confirmExcessScanButton">É peça a mais: contar excedente</button>
+  `;
+  $("#confirmExcessScanButton")?.addEventListener("click", (event) =>
+    scanCurrent(lotId, codigoRz, codigoMl, { triggerButton: event.currentTarget, confirmarExcedente: true })
+  );
 }
 
 const SCAN_FEEDBACK_COLORS = { success: "#0f766e", warning: "#a35c00", error: "" };
@@ -11638,7 +11725,7 @@ function playScanFeedback(tone) {
 // pegar o foco (o leitor continua bipando no campo).
 const SCANNED_PRODUCT_POPUP_MS = 2000;
 
-function showScannedProductPopup(product, { lot = null, codigoRz = "", isExcess = false } = {}) {
+function showScannedProductPopup(product, { lot = null, codigoRz = "", isExcess = false, creditedRz = "" } = {}) {
   if (!product) return null;
   let popup = document.getElementById("scanProductPopup");
   if (!popup) {
@@ -11657,7 +11744,7 @@ function showScannedProductPopup(product, { lot = null, codigoRz = "", isExcess 
   popup.innerHTML = `
     <span class="scan-product-popup-tag">${isExcess ? "Excedente" : "Bipado"}</span>
     <strong class="scan-product-popup-name">${escapeHtml(name)}</strong>
-    <span class="scan-product-popup-meta">${escapeHtml([product.sku ? `SKU ${product.sku}` : "", count].filter(Boolean).join(" · "))}</span>
+    <span class="scan-product-popup-meta">${escapeHtml([product.sku ? `SKU ${product.sku}` : "", creditedRz ? `Pallet ${creditedRz}` : "", count].filter(Boolean).join(" · "))}</span>
   `;
   popup.classList.toggle("scan-product-popup-excess", Boolean(isExcess));
   popup.classList.remove("hidden");
@@ -11672,17 +11759,17 @@ function hideScannedProductPopup() {
   document.getElementById("scanProductPopup")?.classList.add("hidden");
 }
 
-async function handleScanStockEntrySync(lotId, codigoRz, codigoMl, scanResponse, { printed = false, render = true } = {}) {
+async function handleScanStockEntrySync(lotId, codigoRz, codigoMl, scanResponse, { printed = false, render = true, doneText = "Bipagem registrada" } = {}) {
   if (!scanResponse?.bling) return syncPrintedLabelStockEntry(lotId, codigoRz, codigoMl, { printed, render });
   if (render && scanResponse.bling?.lot) renderScanPage(scanResponse.bling.lot, codigoRz, { lastCodigoMl: codigoMl });
   const failed = scanResponse.bling.ok === false && !scanResponse.bling.queued;
   setScanFeedback(scanResponse.bling.queued
-    ? "Bipagem registrada e Bling sincronizando em segundo plano."
+    ? `${doneText} e Bling sincronizando em segundo plano.`
     : failed
-      ? `Bipagem registrada, mas a entrada no Bling falhou: ${scanResponse.bling.error || "verifique a integração."}`
+      ? `${doneText}, mas a entrada no Bling falhou: ${scanResponse.bling.error || "verifique a integração."}`
       : printed
-        ? `Bipagem registrada, etiqueta impressa e entrada lançada no Bling (${scanResponse.bling.deposito?.descricao || "Geral"}).`
-        : `Bipagem registrada e entrada lançada no Bling (${scanResponse.bling.deposito?.descricao || "Geral"}).`,
+        ? `${doneText}, etiqueta impressa e entrada lançada no Bling (${scanResponse.bling.deposito?.descricao || "Geral"}).`
+        : `${doneText} e entrada lançada no Bling (${scanResponse.bling.deposito?.descricao || "Geral"}).`,
   failed ? "error" : "success");
   return scanResponse.bling;
 }

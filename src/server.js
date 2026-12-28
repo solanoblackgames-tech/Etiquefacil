@@ -208,6 +208,7 @@ import {
   updateLotProduct,
   updateUserLotDetails,
   updateUserLotAuction,
+  updateUserLotAutoPallet,
   assertAuctionSkuPrefixFree,
   updateUserLotOperatorVisibility,
   isUserLotHiddenFromOperators,
@@ -2608,6 +2609,15 @@ app.patch("/api/lots/:lotId/operator-visibility", requireAuth, requireOwner, asy
   }
 });
 
+app.patch("/api/lots/:lotId/auto-pallet", requireAuth, requireOwner, async (req, res) => {
+  try {
+    const lot = await updateUserLotAutoPallet(workspaceUserId(req), req.params.lotId, req.body?.baixaAutomaticaPallet === true);
+    res.json({ lot });
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
 app.patch("/api/lots/:lotId/auction", requireAuth, requireAccountManager, async (req, res) => {
   try {
     const lot = await updateUserLotAuction(workspaceUserId(req), req.params.lotId, req.body?.leilao === true);
@@ -3280,12 +3290,29 @@ app.post("/api/lots/:lotId/rz/:codigoRz/scan", requireAuth, requireOpenPallet, a
     const userId = workspaceUserId(req);
     const codigoMl = String(req.body.codigoMl || "").trim().toUpperCase();
     if (!codigoMl) throw new Error("Informe o SKU da etiqueta ou Codigo ML.");
-    const result = await scanLotRz({ userId, lotId: req.params.lotId, codigoRz: req.params.codigoRz, codigoMl });
+    const result = await scanLotRz({
+      userId,
+      lotId: req.params.lotId,
+      codigoRz: req.params.codigoRz,
+      codigoMl,
+      palletAutomatico: req.body?.palletAutomatico === true,
+      confirmarExcedente: req.body?.confirmarExcedente === true
+    });
+    // Nada foi contado: a tela pergunta ao operador e manda a bipagem de novo.
+    if (result.scan?.status === "confirmar_excedente") return res.json(result);
+    // Na baixa automatica a peca pode contar em outro pallet: atividade e entrada no Bling seguem esse pallet.
+    const codigoRz = result.scan?.codigoRz || req.params.codigoRz;
     // Com o status, a bipagem que falhou (desconhecido, historico, outro_rz) nao conta como peca nos paineis.
-    await recordOperatorActivity(req.session.user, "scan_ml", { lotId: req.params.lotId, codigoRz: req.params.codigoRz, codigoMl, status: result.scan?.status || "" });
+    await recordOperatorActivity(req.session.user, "scan_ml", {
+      lotId: req.params.lotId,
+      codigoRz,
+      codigoMl,
+      status: result.scan?.status || "",
+      ...(result.scan?.palletAberto ? { palletAberto: result.scan.palletAberto } : {})
+    });
     if (req.body?.autoStockEntry === true && ["ok", "excedente"].includes(result.scan?.status)) {
-      const item = await getRzStockMovementItem(userId, req.params.lotId, req.params.codigoRz, codigoMl, result.lot);
-      result.bling = await queueScanStockEntry({ userId, lotId: req.params.lotId, codigoRz: req.params.codigoRz, item });
+      const item = await getRzStockMovementItem(userId, req.params.lotId, codigoRz, codigoMl, result.lot);
+      result.bling = await queueScanStockEntry({ userId, lotId: req.params.lotId, codigoRz, item });
     }
     res.json(result);
   } catch (error) {

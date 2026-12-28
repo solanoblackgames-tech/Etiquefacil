@@ -3432,6 +3432,28 @@ export async function updateUserLotOperatorVisibility(userId, lotId, hidden) {
   return summarizeLot(db, lot, true);
 }
 
+// Baixa automatica: a bipagem conta no pallet da planilha que ainda espera a peca, sem o operador
+// trocar de tela. Ligada lote a lote pelo dono da conta.
+export async function updateUserLotAutoPallet(userId, lotId, enabled) {
+  await ensureStore();
+  const baixaAutomaticaPallet = Boolean(enabled);
+  if (hasPostgres()) {
+    const result = await query(
+      "update lots set baixa_automatica_pallet = $3 where id = $1 and user_id = $2 returning id",
+      [lotId, userId, baixaAutomaticaPallet]
+    );
+    if (!result.rows.length) throw notFound("Lote nao encontrado.");
+    return getUserLotDetail(userId, lotId);
+  }
+
+  const db = await readDb();
+  const lot = getUserLotFromDb(db, userId, lotId);
+  if (!lot) throw notFound("Lote nao encontrado.");
+  lot.baixaAutomaticaPallet = baixaAutomaticaPallet;
+  await writeDb(db);
+  return summarizeLot(db, lot, true);
+}
+
 function normalizeSkuPrefix(value) {
   return String(value || "").trim().toUpperCase();
 }
@@ -6957,16 +6979,39 @@ export async function closeBagWithMissing({ userId, transferLotId }) {
   return { lot: { ...lot }, restoredTriageTransferLotIds };
 }
 
-export async function scanLotRz({ userId, lotId, codigoRz, codigoMl }) {
+// palletAutomatico: a tela sabe lidar com a baixa em outro pallet (telas antigas nao mandam).
+// confirmarExcedente: o operador confirmou que a peca sobra mesmo com o lote todo completo.
+export async function scanLotRz({ userId, lotId, codigoRz, codigoMl, palletAutomatico = false, confirmarExcedente = false }) {
   await ensureStore();
   const normalizedMl = normalizeCode(codigoMl);
   if (!normalizedMl) throw new Error("Informe o CÃ³digo ML.");
 
-  if (hasPostgres()) return scanLotRzPg({ userId, lotId, codigoRz, codigoMl: normalizedMl });
+  if (hasPostgres()) return scanLotRzPg({ userId, lotId, codigoRz, codigoMl: normalizedMl, palletAutomatico, confirmarExcedente });
 
   const db = await readDb();
   const lot = getUserLotFromDb(db, userId, lotId);
   if (!lot) throw notFound("Lote nÃ£o encontrado.");
+
+  const palletAberto = codigoRz;
+  if (palletAutomatico && lot.baixaAutomaticaPallet) {
+    const productIds = new Set(db.products.filter((product) => product.lotId === lot.id && productMatchesScannedCode(product, normalizedMl)).map((product) => product.id));
+    const target = productIds.size === 1
+      ? chooseAutoPallet(
+        db.rzItems
+          .filter((item) => item.lotId === lot.id && productIds.has(item.productId))
+          .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")) || String(a.id).localeCompare(String(b.id))),
+        {
+          codigoRz,
+          closedRzs: (db.palletClosures || []).filter((closure) => closure.lotId === lot.id).map((closure) => closure.codigoRz),
+          confirmarExcedente
+        }
+      )
+      : null;
+    if (target?.confirmar) {
+      return { scan: unconfirmedExcessScan({ lotId: lot.id, codigoRz, codigoMl: normalizedMl, palletFechado: target.palletFechado }), lot: summarizeLot(scopeDbToLotRz(db, lot.id, codigoRz), lot, true) };
+    }
+    if (target) codigoRz = target.codigoRz;
+  }
 
   const rzItems = db.rzItems.filter((item) => item.lotId === lot.id && item.codigoRz === codigoRz);
   const sameRzItems = findRzItemsByScannedCode(rzItems, db.products, normalizedMl);
@@ -6979,6 +7024,7 @@ export async function scanLotRz({ userId, lotId, codigoRz, codigoMl }) {
     status: "ok",
     createdAt: new Date().toISOString()
   };
+  if (palletAberto !== codigoRz) scan.palletAberto = palletAberto;
 
   if (sameRzItem) {
     const moved = isPalletRzItemType(sameRzItem.tipoItem) && Number(sameRzItem.qtdConferida || 0) >= Number(sameRzItem.qtdEsperada || 0)
@@ -8376,6 +8422,8 @@ async function ensurePgStore() {
     alter table lots add column if not exists no_sheet_suggestions jsonb not null default '[]'::jsonb;
     alter table lots add column if not exists oculto_operadores boolean not null default false;
     alter table lots add column if not exists leilao boolean not null default false;
+    alter table lots add column if not exists baixa_automatica_pallet boolean not null default false;
+    alter table scans add column if not exists pallet_aberto text;
     alter table products add column if not exists ean text not null default '';
     alter table products add column if not exists ncm text not null default '';
     alter table products add column if not exists data_validade text not null default '';
@@ -8655,6 +8703,12 @@ async function ensurePgLightweightColumns() {
     await query("alter table lots add column if not exists leilao boolean not null default false");
   } catch (error) {
     console.error("Falha ao garantir coluna lots.leilao:", error.message);
+  }
+  try {
+    await query("alter table lots add column if not exists baixa_automatica_pallet boolean not null default false");
+    await query("alter table scans add column if not exists pallet_aberto text");
+  } catch (error) {
+    console.error("Falha ao garantir colunas da baixa automatica no pallet:", error.message);
   }
   try {
     await query("alter table triage_items add column if not exists leilao boolean not null default false");
@@ -9834,14 +9888,27 @@ async function insertCatalogRejectedRequestRows(client, requests = []) {
   );
 }
 
-async function scanLotRzPg({ userId, lotId, codigoRz, codigoMl }) {
+async function scanLotRzPg({ userId, lotId, codigoRz, codigoMl, palletAutomatico = false, confirmarExcedente = false }) {
+  if (palletAutomatico) await ensurePalletClosuresTablePg();
   const client = await getPgPool().connect();
+  const palletAberto = codigoRz;
   let scan;
   try {
     await client.query("begin");
     const lotResult = await client.query("select * from lots where id = $1 and user_id = $2 limit 1", [lotId, userId]);
     const lot = lotResult.rows[0] && lotFromRow(lotResult.rows[0]);
     if (!lot) throw notFound("Lote nÃ£o encontrado.");
+
+    if (palletAutomatico && lot.baixaAutomaticaPallet) {
+      const target = await chooseAutoPalletPg(client, { lotId: lot.id, codigoRz, codigoMl, confirmarExcedente });
+      if (target?.confirmar) scan = unconfirmedExcessScan({ lotId: lot.id, codigoRz, codigoMl, palletFechado: target.palletFechado });
+      else if (target) codigoRz = target.codigoRz;
+    }
+    // Nada e gravado enquanto o operador nao confirma o excedente.
+    if (scan) {
+      await client.query("rollback");
+      return { scan, lot: await getUserLotRzDetail(userId, lotId, codigoRz) };
+    }
 
     scan = {
       id: randomUUID(),
@@ -9851,6 +9918,7 @@ async function scanLotRzPg({ userId, lotId, codigoRz, codigoMl }) {
       status: "ok",
       createdAt: new Date().toISOString()
     };
+    if (palletAberto !== codigoRz) scan.palletAberto = palletAberto;
 
     const sameRzResult = await client.query(
       `
@@ -9931,6 +9999,7 @@ async function scanLotRzPg({ userId, lotId, codigoRz, codigoMl }) {
        values ($1, $2, $3, $4, $5, $6, $7)`,
       [scan.id, scan.lotId, scan.codigoRz, scan.codigoMl, scan.status, scan.history ? JSON.stringify(scan.history) : null, scan.createdAt]
     );
+    if (scan.palletAberto) await client.query("update scans set pallet_aberto = $2 where id = $1", [scan.id, scan.palletAberto]);
     await client.query("commit");
   } catch (error) {
     await client.query("rollback");
@@ -13286,6 +13355,7 @@ function lotFromRow(row) {
     noSheetSuggestions: normalizeNoSheetSuggestions(row.no_sheet_suggestions || []),
     ocultoOperadores: Boolean(row.oculto_operadores),
     leilao: Boolean(row.leilao),
+    baixaAutomaticaPallet: Boolean(row.baixa_automatica_pallet),
     createdAt: iso(row.created_at)
   };
 }
@@ -15203,6 +15273,57 @@ function suggestRzsForOtherPalletScan(productItems, currentRz) {
     .map(({ codigoRz, pendente }) => ({ codigoRz, pendente }));
 }
 
+// Baixa automatica: em qual pallet da planilha a peca bipada conta. Recebe as linhas do produto no lote.
+// Pallet aberto na tela primeiro; depois a ordem da planilha, pulando pallets fechados. Sem peca faltando,
+// pede confirmacao antes de virar excedente. null = segue a bipagem comum (ex.: pallet montado sem planilha).
+function chooseAutoPallet(items, { codigoRz, closedRzs = [], confirmarExcedente = false }) {
+  if (items.some((item) => item.codigoRz === codigoRz && !SHEET_ITEM_TYPES.has(item.tipoItem))) return null;
+  const closed = new Set(closedRzs.map(normalizeCode));
+  const isPending = (item) => Number(item.qtdConferida || 0) < Number(item.qtdEsperada || 0);
+  const sheetItems = items.filter((item) => SHEET_ITEM_TYPES.has(item.tipoItem));
+  const open = sheetItems.filter((item) => !closed.has(normalizeCode(item.codigoRz)));
+  const current = open.filter((item) => item.codigoRz === codigoRz);
+  const ordered = [...current, ...open.filter((item) => item.codigoRz !== codigoRz)];
+  const pending = ordered.find(isPending);
+  if (pending) return { codigoRz: pending.codigoRz };
+  // A vaga existe, mas em pallet fechado: nao e excedente, o encarregado precisa reabrir.
+  const pendingClosed = sheetItems.find(isPending);
+  if (pendingClosed && !confirmarExcedente) return { confirmar: true, palletFechado: pendingClosed.codigoRz };
+  if (!open.length) return null;
+  return confirmarExcedente ? { codigoRz: ordered[0].codigoRz } : { confirmar: true };
+}
+
+const SHEET_ITEM_TYPES = new Set(["esperado", "excedente_outro_rz"]);
+
+async function chooseAutoPalletPg(client, { lotId, codigoRz, codigoMl, confirmarExcedente }) {
+  // Trava todas as linhas do produto, sempre na mesma ordem: dois operadores bipando o mesmo modelo
+  // ao mesmo tempo nao ocupam a mesma vaga.
+  const result = await client.query(
+    `
+      select ri.*
+      from rz_items ri
+      join products p on p.id = ri.product_id
+      where ri.lot_id = $1
+        and (
+          upper(trim(p.codigo_ml)) = upper(trim($2))
+          or upper(trim(p.sku)) = upper(trim($2))
+          or regexp_replace(upper(trim(p.sku)), '[^0-9A-Z .$/+%-]', '-', 'g') = upper(trim($2))
+        )
+      order by ri.created_at asc, ri.id asc
+      for update of ri
+    `,
+    [lotId, codigoMl]
+  );
+  const items = result.rows.map(rzItemFromRow);
+  if (new Set(items.map((item) => item.productId)).size !== 1) return null;
+  const closures = await client.query("select codigo_rz from pallet_closures where lot_id = $1", [lotId]);
+  return chooseAutoPallet(items, { codigoRz, closedRzs: closures.rows.map((row) => row.codigo_rz), confirmarExcedente });
+}
+
+function unconfirmedExcessScan({ lotId, codigoRz, codigoMl, palletFechado = "" }) {
+  return { lotId, codigoRz, codigoMl, status: "confirmar_excedente", palletFechado };
+}
+
 function findLotProductByScannedCode(products, lotId, code) {
   const matches = products.filter((product) => product.lotId === lotId && productMatchesScannedCode(product, code));
   ensureUnambiguousProductMatches(matches);
@@ -15273,6 +15394,7 @@ function scanFromRow(row) {
     codigoMl: row.codigo_ml,
     status: row.status,
     history: row.history || undefined,
+    palletAberto: row.pallet_aberto || undefined,
     createdAt: iso(row.created_at)
   };
 }
