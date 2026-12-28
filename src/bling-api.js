@@ -1,3 +1,4 @@
+import { createBlingDepositsCache } from "./bling-deposits-cache.js";
 import { blingUsageLabel, getBlingRateLimiter, getBlingTokenRateLimiter } from "./bling-rate-limit.js";
 
 const BLING_API_BASE_URL = "https://api.bling.com.br/Api/v3";
@@ -9,6 +10,8 @@ const WMS_EXPEDITION_LOOKBACK_DAYS = 7;
 const WMS_EXPEDITION_MAX_PAGES = 5;
 const blingSupplierCache = new Map();
 const tokenRefreshes = new Map();
+// Compartilhada entre as telas e os envios de estoque.
+const depositsCache = createBlingDepositsCache();
 
 export async function runBlingHomologation({ integration, saveIntegration, fetchImpl = globalThis.fetch } = {}) {
   if (!integration?.accessToken) throw new Error("Informe o access token do Bling para executar a homologacao.");
@@ -473,8 +476,7 @@ export async function syncBlingStockMovement({ integration, item, depositoName, 
 
 export async function prepareBlingWmsInventoryEntry({ integration, sku, depositName, observation, saveIntegration }) {
   const client = new BlingApiClient(integration, saveIntegration);
-  const response = await client.request("/depositos", { query: { descricao: depositName, situacao: 1, limite: 100 } });
-  const deposits = (response.data || []).filter((deposit) => deposit.id && normalizeText(deposit.descricao) === normalizeText(depositName));
+  const deposits = (await client.findDepositsByName(depositName)).filter((deposit) => deposit.id && normalizeText(deposit.descricao) === normalizeText(depositName));
   if (deposits.length !== 1) throw new Error(`Confira o cadastro do depósito ${depositName} no Bling.`);
   const products = (await client.findProductsBySkus([sku])).filter((product) => product.id && !["I", "E"].includes(product.situacao));
   if (!products.length) throw new Error(`SKU ${sku} sem cadastro ativo no Bling.`);
@@ -509,9 +511,14 @@ export async function listBlingProductCategories({ integration, saveIntegration 
   }
 }
 
-export async function listBlingDeposits({ integration, saveIntegration }) {
+export async function listBlingDeposits({ integration, saveIntegration, refresh = false }) {
   const client = new BlingApiClient(integration, saveIntegration);
-  return client.listDeposits();
+  return client.listDeposits({ refresh });
+}
+
+// Outra empresa pode ter sido conectada: a lista antiga nao vale mais.
+export function forgetBlingDeposits(userId, account = "principal") {
+  depositsCache.forget(userId, account);
 }
 
 export async function getBlingStockBalancesForSkus({ integration, skus = [], depositoName, saveIntegration }) {
@@ -631,7 +638,7 @@ export async function listBlingSalesChannels({ integration, saveIntegration }) {
 export async function listBlingSalesChannelsForDeposit({ integration, depositName, saveIntegration }) {
   const client = new BlingApiClient(integration, saveIntegration);
   const expected = normalizeText(depositName);
-  const deposit = (await client.listDeposits()).find((candidate) => normalizeText(candidate.descricao) === expected);
+  const deposit = (await client.findDepositsByName(depositName)).find((candidate) => normalizeText(candidate.descricao) === expected);
   if (!deposit) throw new Error(`Deposito "${depositName}" nao encontrado nesta conta Bling.`);
   const channels = await client.listSalesChannels();
   const result = [];
@@ -814,6 +821,8 @@ class BlingApiClient {
     this.integration = integration;
     this.saveIntegration = saveIntegration;
     this.rateLimiter = getBlingRateLimiter(integration);
+    this.depositsOwner = integration.userId || integration.accessToken;
+    this.depositsAccount = integration.account || "principal";
     this.supplierContactType = null;
   }
 
@@ -958,21 +967,33 @@ class BlingApiClient {
   }
 
   async findDepositByDescription(description) {
-    const payload = await this.request("/depositos", {
-      query: { descricao: description, situacao: 1, limite: 100 }
-    });
+    const deposits = await this.findDepositsByName(description);
     const normalized = normalizeText(description);
-    return (payload?.data || []).find((deposito) => normalizeText(deposito.descricao) === normalized) || (payload?.data || [])[0];
+    return deposits.find((deposito) => normalizeText(deposito.descricao) === normalized) || deposits[0];
   }
 
-  async listDeposits() {
+  // Usa a lista guardada; so pergunta pelo nome ao Bling quando ela nao tem exatamente um deposito
+  // com esse nome (deposito criado agora, repetido ou fora dos 100 primeiros).
+  async findDepositsByName(name) {
+    const normalized = normalizeText(name);
+    const known = (await this.listDeposits()).filter((deposito) => deposito.id && normalizeText(deposito.descricao) === normalized);
+    if (known.length === 1) return known;
     const payload = await this.request("/depositos", {
-      query: { situacao: 1, limite: 100 }
+      query: { descricao: name, situacao: 1, limite: 100 }
     });
-    return (payload?.data || []).map((deposito) => ({
-      id: deposito.id,
-      descricao: deposito.descricao || ""
-    }));
+    return payload?.data || [];
+  }
+
+  async listDeposits({ refresh = false } = {}) {
+    return depositsCache.get(this.depositsOwner, this.depositsAccount, async () => {
+      const payload = await this.request("/depositos", {
+        query: { situacao: 1, limite: 100 }
+      });
+      return (payload?.data || []).map((deposito) => ({
+        id: deposito.id,
+        descricao: deposito.descricao || ""
+      }));
+    }, { refresh });
   }
 
   // O vendedor marca o pedido como Atendido no Bling e isso libera a expedicao. Busca os pedidos

@@ -182,3 +182,27 @@ test("WMS entry stops after 48 failures and restarts when its own Bling account 
     assert.equal(restarted.attempts, 0);
   });
 });
+
+test("revalidating pending SKUs restarts only the stopped WMS entries whose SKU now exists in Bling", async () => {
+  await withStore("queue-limit-revalidate", async (store) => {
+    const wms = { lotId: null, type: store.WMS_BLING_ENTRY_JOB, status: "wms_stopped", attempts: 48, nextRunAt: FAR, payload: { depositName: "Venda B2B" } };
+    await store.writeDb(baseDb([
+      wms,
+      { ...wms, id: "job-2", productId: "p2", sku: "SKU-p2" },
+      { ...wms, id: "job-3", productId: "u3", payload: { depositName: "Ecommerce" } },
+      { ...wms, id: "job-4", userId: "user-2", productId: "p3" },
+      { id: "job-5", productId: "p1", type: "stock_transfer", status: "stopped", attempts: 48, nextRunAt: FAR }
+    ]));
+    const lookupProduct = async (sku) => (sku === "SKU-p1" ? { sku } : null);
+    const result = await store.revalidateWmsPendingSkus({ userId: "user-1", depositName: "VENDA B2B", lookupProduct });
+    assert.equal(result.entriesResumed, 1);
+    assert.deepEqual(result.registered, ["SKU-p1"]);
+    assert.deepEqual(result.stillPending, ["SKU-p2"]);
+    const restarted = await findJob(store);
+    assert.equal(restarted.status, "wms_pending");
+    assert.equal(restarted.attempts, 0);
+    for (const id of ["job-2", "job-3", "job-4"]) assert.equal((await findJob(store, id)).status, "wms_stopped");
+    assert.equal((await findJob(store, "job-5")).status, "stopped");
+    assert.deepEqual((await store.listDueBlingSyncJobs()).map((item) => item.id), ["job-1"]);
+  });
+});

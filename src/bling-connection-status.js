@@ -4,6 +4,11 @@ export function isBlingAuthorizationFailure(message = "") {
   return new RegExp(BLING_AUTHORIZATION_ERROR_PATTERN, "i").test(String(message));
 }
 
+// Inclui a mensagem do proprio sistema quando a conta ainda nao foi autorizada.
+export function isBlingAuthorizationNeeded(message = "") {
+  return isBlingAuthorizationFailure(message) || /^Autorize a (conta|integracao) Bling/i.test(String(message || ""));
+}
+
 export function withBlingAuthorizationFailure(integration, message) {
   if (!isBlingAuthorizationFailure(message)) return integration;
   return {
