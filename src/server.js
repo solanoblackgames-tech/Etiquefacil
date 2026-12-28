@@ -50,6 +50,7 @@ import {
   syncBlingStockMovement,
   prepareBlingWmsInventoryEntry,
   isRejectedBlingStockEntry,
+  BlingTransferUnconfirmedError,
   syncBlingStockTransfers,
   updateExistingBlingProducts,
   updateBlingProductFromTriage,
@@ -164,6 +165,8 @@ import {
   relocateWmsUnits,
   suggestWmsLocationsForCode,
   markBlingSyncJobFailed,
+  hasStartedStockTransfer,
+  saveStockTransferProgress,
   resumeUserBlingSyncJobs,
   markBlingSyncJobSucceeded,
   markTransferLotSynced,
@@ -2130,6 +2133,8 @@ const blingTransferDeps = {
   saveIntegration: (...args) => saveUserBlingIntegration(...args),
   markTransferLotSynced: (...args) => markTransferLotSynced(...args),
   enqueueStockTransferSync: (...args) => enqueueStockTransferSync(...args),
+  hasStartedStockTransfer: (...args) => hasStartedStockTransfer(...args),
+  saveStockTransferProgress: (...args) => saveStockTransferProgress(...args),
   recordActivity: (...args) => recordOperatorActivity(...args),
   transferItemsForBling: (...args) => transferItemsForBling(...args),
   registerBagDispatch: (...args) => registerBagDispatch(...args),
@@ -4993,7 +4998,7 @@ async function enqueueStockBalanceSync({ userId, lot, items, observacao, errorMe
   });
 }
 
-async function enqueueStockTransferSync({ userId, lot, items, observacao, errorMessage, markLotSynced = false, actorUserId = null }) {
+async function enqueueStockTransferSync({ userId, lot, items, observacao, errorMessage, markLotSynced = false, actorUserId = null, progresso = null }) {
   const transferKey = items.length === 1 && items[0]?.id ? items[0].id : "all";
   return enqueueBlingSyncJob({
     userId,
@@ -5008,7 +5013,8 @@ async function enqueueStockTransferSync({ userId, lot, items, observacao, errorM
       depositoDestinoName: lot.depositoDestino,
       observacao,
       markLotSynced,
-      ...(actorUserId ? { actorUserId } : {})
+      ...(actorUserId ? { actorUserId } : {}),
+      ...(progresso ? { progresso } : {})
     },
     errorMessage
   });
@@ -5960,7 +5966,7 @@ async function processBlingSyncQueue() {
 
         await markBlingSyncJobSucceeded(job.id);
       } catch (error) {
-        await markBlingSyncJobFailed(job.id, error.message);
+        await markBlingSyncJobFailed(job.id, error.message, { stop: error instanceof BlingTransferUnconfirmedError });
       }
     }
   } catch (error) {
