@@ -1,4 +1,4 @@
-import { getBlingRateLimiter, getBlingTokenRateLimiter } from "./bling-rate-limit.js";
+import { blingUsageLabel, getBlingRateLimiter, getBlingTokenRateLimiter } from "./bling-rate-limit.js";
 
 const BLING_API_BASE_URL = "https://api.bling.com.br/Api/v3";
 const BLING_OAUTH_TOKEN_URL = `${BLING_API_BASE_URL}/oauth/token`;
@@ -1127,7 +1127,7 @@ class BlingApiClient {
       }
     }
 
-    await this.waitForRequestSlot();
+    await this.waitForRequestSlot(blingUsageLabel(method, path));
 
     const response = await fetchWithTimeout(url, {
       method,
@@ -1168,8 +1168,8 @@ class BlingApiClient {
     if (this.saveIntegration) await this.saveIntegration(this.integration);
   }
 
-  async waitForRequestSlot() {
-    await this.rateLimiter.acquire();
+  async waitForRequestSlot(label) {
+    await this.rateLimiter.acquire(label);
   }
 }
 
@@ -1298,7 +1298,7 @@ class BlingHomologationClient {
 
   async request(path, { method = "GET", body = null, retry = true, rateLimitRetries = 0 } = {}) {
     await this.refreshTokenIfNeeded();
-    await this.waitForRequestSlot();
+    await this.waitForRequestSlot(blingUsageLabel(method, path));
 
     const response = await this.fetchImpl(`${BLING_API_BASE_URL}${path}`, {
       method,
@@ -1348,8 +1348,8 @@ class BlingHomologationClient {
     if (this.saveIntegration) await this.saveIntegration(this.integration);
   }
 
-  async waitForRequestSlot() {
-    await this.rateLimiter.acquire();
+  async waitForRequestSlot(label) {
+    await this.rateLimiter.acquire(label);
   }
 }
 

@@ -58,6 +58,7 @@ import { buildManualTvSales, createTvSalesSync } from "./tv-sales.js";
 import { BLING_STOCK_TRANSFER_HEADERS, buildBlingCsv, buildBlingStockEntryCsv, buildBlingStockTransferRows, importSpecialistWorkbook, importUnifiedLotWorkbook, parseNumber, roundMoney } from "./domain.js";
 import { getBlingTokenRateLimiter } from "./bling-rate-limit.js";
 import { isBlingAuthorizationFailure, withBlingAuthorizationFailure } from "./bling-connection-status.js";
+import { createBlingDepositsCache } from "./bling-deposits-cache.js";
 import { buildRuntimeConfig } from "./config.js";
 import { createSender, initGlobalview } from "./globalview.js";
 import { clientErrorRoute, noteApiError, observeApi, processHandlers, rememberSessionUser } from "./globalview-express.js";
@@ -282,6 +283,7 @@ const LOGIN_MAX_FAILURES = 5;
 const LOGIN_LOCK_MS = 15 * 60 * 1000;
 const loginFailures = new Map();
 const LARGE_QR_LABEL_EMAIL = "solanoblackgames@gmail.com";
+const BLING_AUTHORIZATION_REQUIRED = "BLING_AUTHORIZATION_REQUIRED";
 const BLING_STOCK_DEPOSIT = process.env.BLING_STOCK_DEPOSIT || "Geral";
 const usePgSessionStore = hasPostgres();
 const ADMIN_USER = {
@@ -1346,17 +1348,20 @@ app.post("/api/operator-invites/:token/accept", async (req, res) => {
   }
 });
 
+const blingDepositsCache = createBlingDepositsCache();
+
 app.get("/api/bling/deposits", requireAuth, requireTransferOrTriageAccess, async (req, res) => {
   try {
     const userId = workspaceUserId(req);
     const account = normalizeBlingAccount(req.query.account);
     const integration = await getRequiredBlingAccountCredentials(userId, account);
-    const deposits = await listBlingDeposits({
+    const deposits = await blingDepositsCache.get(userId, account, () => listBlingDeposits({
       integration,
       saveIntegration: blingAccountSaver(userId, account)
-    });
+    }), { refresh: req.query.refresh === "1" });
     res.json({ deposits });
   } catch (error) {
+    if (isBlingAuthorizationFailure(error.message)) error.code = BLING_AUTHORIZATION_REQUIRED;
     sendError(res, error);
   }
 });
@@ -2239,11 +2244,15 @@ async function handleBlingOAuthCallback(req, res, redirectUri) {
     };
     if (account === BLING_PRIMARY_ACCOUNT) {
       await saveUserBlingIntegration(userId, credentials);
+      blingDepositsCache.forget(userId, account);
       await resumeUserBlingSyncJobs(userId);
       scheduleBlingSyncQueue();
     } else {
       const company = await assertDistinctBlingCompany(userId, credentials);
       await saveBlingAccountIntegration(userId, account, { ...credentials, companyId: company?.id || "", companyName: company?.name || "" });
+      blingDepositsCache.forget(userId, account);
+      await resumeUserBlingSyncJobs(userId, { account });
+      scheduleBlingSyncQueue();
     }
     res.redirect(`/perfil?bling=connected${account === BLING_PRIMARY_ACCOUNT ? "" : `&account=${account}`}`);
   } catch (error) {
@@ -4398,12 +4407,17 @@ async function getBlingAccountAppCredentials(userId, account) {
   return getBlingAppCredentials(userId);
 }
 
+// O codigo diz a tela que falta mesmo autorizar; um limite ou queda do Bling nao leva esse codigo.
+function blingAuthorizationRequired(message) {
+  return Object.assign(new Error(message), { code: BLING_AUTHORIZATION_REQUIRED });
+}
+
 async function getRequiredBlingAccountCredentials(userId, account) {
   const normalized = normalizeBlingAccount(account);
   if (normalized === BLING_PRIMARY_ACCOUNT) return getRequiredBlingCredentials(userId);
   const integration = await getBlingAccountCredentials(userId, normalized);
   if (!integration?.accessToken || !integration?.refreshToken) {
-    throw new Error(`Autorize a conta Bling ${normalized === "ecommerce" ? "Ecommerce" : normalized} na aba Perfil antes de continuar.`);
+    throw blingAuthorizationRequired(`Autorize a conta Bling ${normalized === "ecommerce" ? "Ecommerce" : normalized} na aba Perfil antes de continuar.`);
   }
   const blingApp = await getBlingAccountAppCredentials(userId, normalized);
   return {
@@ -4446,7 +4460,7 @@ async function assertDistinctBlingCompany(userId, credentials) {
 async function getRequiredBlingCredentials(userId) {
   const integration = await getUserBlingCredentials(userId);
   if (!integration?.accessToken || !integration?.refreshToken) {
-    throw new Error("Autorize a integracao Bling na aba Perfil antes de enviar dados.");
+    throw blingAuthorizationRequired("Autorize a integracao Bling na aba Perfil antes de enviar dados.");
   }
   const blingApp = await getBlingAppCredentials(userId);
   return {

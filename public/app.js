@@ -57,6 +57,7 @@ const state = {
   blingDeposits: [],
   blingDepositsLoaded: false,
   blingDepositsError: "",
+  blingDepositsNeedAuthorization: false,
   profileSection: "entries",
   lots: [],
   selectedLotId: null,
@@ -3389,7 +3390,7 @@ function renderTriageOriginDepositSelect(form, settings) {
   const current = settings.defaultOriginDeposit || deposits[0] || "";
   select.innerHTML = deposits.length
     ? deposits.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join("")
-    : '<option value="">Autorize o Bling para carregar depositos</option>';
+    : `<option value="">${state.blingDepositsNeedAuthorization ? "Autorize o Bling para carregar depositos" : "Depositos indisponiveis"}</option>`;
   select.disabled = !deposits.length;
   select.value = deposits.includes(current) ? current : deposits[0] || "";
 }
@@ -3399,7 +3400,7 @@ function renderTriageDepositChoices(settings) {
   if (!wrapper) return;
   const deposits = triageAvailableDepositNames(settings);
   if (state.blingDepositsError && !deposits.length) {
-    wrapper.innerHTML = `<p class="message">${escapeHtml(state.blingDepositsError)} Autorize o Bling em Perfil > Integre ao Bling.</p>`;
+    wrapper.innerHTML = `<p class="message">${escapeHtml(state.blingDepositsError)}</p>`;
     return;
   }
   if (!state.blingDepositsLoaded && !deposits.length) {
@@ -3407,7 +3408,7 @@ function renderTriageDepositChoices(settings) {
     return;
   }
   if (!deposits.length) {
-    wrapper.innerHTML = '<p class="message">Nenhum deposito do Bling carregado. Autorize o Bling em Perfil > Integre ao Bling.</p>';
+    wrapper.innerHTML = '<p class="message">Nenhum deposito ativo foi encontrado no Bling.</p>';
     return;
   }
   const used = new Set((settings.diagnosisOptions || []).map((option) => String(option.depositDestination || "").trim()).filter(Boolean));
@@ -3456,9 +3457,10 @@ async function loadBlingAccountDeposits(account) {
   try {
     const response = await api(`/api/bling/deposits?account=${encodeURIComponent(account)}`);
     state.blingDepositsByAccount[account] = (response.deposits || []).map((deposit) => deposit.descricao).filter(Boolean);
+    state.blingDepositsAccountError = state.blingDepositsByAccount[account].length ? "" : "Nenhum deposito ativo no Bling";
   } catch (error) {
     state.blingDepositsByAccount[account] = [];
-    state.blingDepositsAccountError = error.message;
+    state.blingDepositsAccountError = isBlingAuthorizationRequired(error) ? "Autorize o Bling desta conta em Perfil" : "Depositos indisponiveis no momento";
   }
   document.querySelectorAll("[data-wms-deposit-card]").forEach((card) => {
     if (card.querySelector('[name="wmsBlingAccount"]')?.value === account) refreshWmsCardDepositOptions(card);
@@ -3480,7 +3482,7 @@ function refreshWmsCardDepositOptions(card) {
   select.disabled = !options.length;
   select.innerHTML = options.length
     ? options.map((name) => `<option value="${escapeHtml(name)}" ${name === current ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")
-    : `<option value="">${escapeHtml(account === "principal" ? "Depositos indisponiveis" : "Autorize o Bling desta conta em Perfil")}</option>`;
+    : `<option value="">${escapeHtml(account === "principal" ? "Depositos indisponiveis" : state.blingDepositsAccountError || "Carregando depositos...")}</option>`;
 }
 
 function handleWmsAccountChange(event) {
@@ -8918,6 +8920,7 @@ function wmsBlingEntryLabel(status) {
     sending: "Bling enviando",
     sent: "Entrada no Bling confirmada",
     failed: "Falha no Bling · nova tentativa na fila",
+    stopped: "Envio ao Bling parado · autorize o Bling de novo em Perfil",
     needs_review: "Conferir entrada no Bling"
   }[status] || "";
 }
@@ -9345,15 +9348,26 @@ async function loadTransferLots(selectId = state.selectedTransferLotId) {
   }
 }
 
+function isBlingAuthorizationRequired(error) {
+  return error.code === "BLING_AUTHORIZATION_REQUIRED";
+}
+
+function blingDepositsErrorText(error) {
+  if (isBlingAuthorizationRequired(error)) return `${error.message} Autorize o Bling em Perfil > Integre ao Bling para selecionar os depositos.`;
+  if (error.status === 429) return "O Bling atingiu o limite de consultas desta conta. Os depositos voltam a carregar em alguns minutos; voce nao precisa autorizar de novo.";
+  return error.message;
+}
+
 async function loadBlingDeposits({ force = false, quiet = false } = {}) {
   const form = $("#transferLotForm");
   if (state.blingDepositsLoaded && !force) return;
   renderDepositSelects({ loading: true });
   try {
-    const response = await api("/api/bling/deposits");
+    const response = await api(`/api/bling/deposits${force ? "?refresh=1" : ""}`);
     state.blingDeposits = response.deposits || [];
     state.blingDepositsLoaded = true;
     state.blingDepositsError = "";
+    state.blingDepositsNeedAuthorization = false;
     renderDepositSelects();
     if (!quiet && form && !state.blingDeposits.length) {
       $("#transferMessage").style.color = "";
@@ -9362,11 +9376,12 @@ async function loadBlingDeposits({ force = false, quiet = false } = {}) {
   } catch (error) {
     state.blingDeposits = [];
     state.blingDepositsLoaded = false;
-    state.blingDepositsError = error.message;
+    state.blingDepositsError = blingDepositsErrorText(error);
+    state.blingDepositsNeedAuthorization = isBlingAuthorizationRequired(error);
     renderDepositSelects({ error: error.message });
     if (!quiet && form) {
       $("#transferMessage").style.color = "";
-      $("#transferMessage").textContent = `${error.message} Autorize o Bling em Perfil > Integre ao Bling para selecionar os depositos.`;
+      $("#transferMessage").textContent = state.blingDepositsError;
     }
   }
 }
