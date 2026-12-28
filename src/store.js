@@ -31,6 +31,7 @@ import {
   wmsUnitMatchesCode
 } from "./wms-units.js";
 import { computeCatalogReviewSignals } from "./catalog-review.js";
+import { isBlingRateLimitFailure } from "./bling-rate-limit.js";
 import { BLING_AUTHORIZATION_ERROR_PATTERN, isBlingAuthorizationFailure, withBlingAuthorizationFailure } from "./bling-connection-status.js";
 
 const { Pool } = pg;
@@ -49,6 +50,10 @@ let wmsUnitTablesReady = null;
 let wmsExpeditionTablesReady = null;
 let localWmsWrites = Promise.resolve();
 export const WMS_BLING_ENTRY_JOB = "wms_inventory_entry";
+// Com a espera crescente ate 32 min, 48 falhas levam cerca de um dia. Depois disso o item fica
+// parado (stopped/wms_stopped), com os dados guardados, ate novo envio ou reconexao do Bling.
+const MAX_BLING_JOB_ATTEMPTS = 48;
+const RATE_LIMIT_RETRY_MS = 5 * 60_000;
 
 const NO_SHEET_ORIGINS = ["lote_sem_planilha", "entrada_diversos"];
 const EXCESS_EXPORT_ORIGINS = ["excedente_externo", "lote_sem_planilha_manual"];
@@ -3557,7 +3562,7 @@ export async function getUserBlingIntegration(userId) {
     const result = await query(`
       select b.*, (
         select j.error_message from bling_sync_jobs j
-        where j.user_id = b.user_id and j.status = 'failed'
+        where j.user_id = b.user_id and j.status in ('failed', 'stopped')
           and j.updated_at >= b.updated_at and j.error_message ~* $2
         order by j.updated_at desc limit 1
       ) as authorization_error
@@ -3570,7 +3575,7 @@ export async function getUserBlingIntegration(userId) {
   const db = await readDb();
   const integration = (db.blingIntegrations || []).find((item) => item.userId === userId) || null;
   const failure = (db.blingSyncJobs || []).find((job) =>
-    job.userId === userId && job.status === "failed" &&
+    job.userId === userId && ["failed", "stopped"].includes(job.status) &&
     String(job.updatedAt || "") >= String(integration?.updatedAt || "") && isBlingAuthorizationFailure(job.errorMessage)
   );
   return withBlingAuthorizationFailure(publicBlingIntegration(integration), integration && failure?.errorMessage);
@@ -3827,6 +3832,7 @@ export async function enqueueBlingSyncJob({
           lot_id = excluded.lot_id,
           sku = excluded.sku,
           status = 'pending',
+          attempts = 0,
           payload = case
             when excluded.type in ('stock_entry', 'stock_exit') then
               jsonb_set(
@@ -3873,7 +3879,7 @@ export async function enqueueBlingSyncJob({
       ...db.blingSyncJobs[index],
       ...normalized,
       id: db.blingSyncJobs[index].id,
-      attempts: db.blingSyncJobs[index].attempts || 0,
+      attempts: 0,
       payload,
       status: "pending",
       updatedAt: normalized.updatedAt
@@ -4191,7 +4197,7 @@ export async function markBlingSyncJobSucceeded(jobId, { processedPayload = null
   const job = current;
   db.blingSyncJobs = (db.blingSyncJobs || []).filter((item) => item.id !== jobId);
   if (job) {
-    const hasRemaining = (db.blingSyncJobs || []).some((item) => item.productId === job.productId && ["pending", "failed"].includes(item.status));
+    const hasRemaining = (db.blingSyncJobs || []).some((item) => item.productId === job.productId && ["pending", "failed", "stopped"].includes(item.status));
     const product = db.products.find((item) => item.id === job.productId && item.lotId === job.lotId);
     if (!hasRemaining && product && isBlingQueueAlert(product.blingAlertMessage)) {
       product.blingAlertMessage = "";
@@ -4214,7 +4220,7 @@ function stockMovementProcessedQuantities(payload) {
 async function finishDeletedBlingSyncJobPg(job) {
   if (job) {
     const remaining = await query(
-      "select 1 from bling_sync_jobs where product_id = $1 and status in ('pending', 'failed') limit 1",
+      "select 1 from bling_sync_jobs where product_id = $1 and status in ('pending', 'failed', 'stopped') limit 1",
       [job.productId]
     );
     if (!remaining.rows.length && job.lotId) await clearProductBlingQueueAlert(job.userId, job.lotId, job.productId);
@@ -4222,20 +4228,34 @@ async function finishDeletedBlingSyncJobPg(job) {
   return { ok: true, job };
 }
 
-export async function resumeUserBlingSyncJobs(userId) {
+// So a conta principal usa a fila geral; as entradas do WMS voltam quando a conta delas reconecta.
+export async function resumeUserBlingSyncJobs(userId, { account = BLING_PRIMARY_ACCOUNT } = {}) {
   await ensureStore();
   const now = new Date().toISOString();
+  const statuses = account === BLING_PRIMARY_ACCOUNT ? ["pending", "failed", "stopped"] : [];
   if (hasPostgres()) {
     const result = await query(
-      "update bling_sync_jobs set status = 'pending', next_run_at = $2, updated_at = $2 where user_id = $1 and status in ('pending', 'failed') returning id",
-      [userId, now]
+      `
+        update bling_sync_jobs
+        set attempts = case when status in ('stopped', 'wms_stopped') then 0 else attempts end,
+            status = case when status = 'wms_stopped' then 'wms_pending' else 'pending' end,
+            next_run_at = $2,
+            updated_at = $2
+        where user_id = $1
+          and (status = any($3::text[]) or (status = 'wms_stopped' and coalesce(payload->>'account', $5) = $4))
+        returning id
+      `,
+      [userId, now, statuses, account, BLING_PRIMARY_ACCOUNT]
     );
     return { resumed: result.rows.length };
   }
   const db = await readDb();
-  const jobs = (db.blingSyncJobs || []).filter((job) => job.userId === userId && ["pending", "failed"].includes(job.status));
+  const jobs = (db.blingSyncJobs || []).filter((job) => job.userId === userId && (
+    statuses.includes(job.status) || (job.status === "wms_stopped" && (job.payload?.account || BLING_PRIMARY_ACCOUNT) === account)
+  ));
   for (const job of jobs) {
-    job.status = "pending";
+    if (["stopped", "wms_stopped"].includes(job.status)) job.attempts = 0;
+    job.status = job.status === "wms_stopped" ? "wms_pending" : "pending";
     job.nextRunAt = now;
     job.updatedAt = now;
   }
@@ -4250,12 +4270,11 @@ export async function markBlingSyncJobFailed(jobId, errorMessage = "") {
     const current = await query("select * from bling_sync_jobs where id = $1 limit 1", [jobId]);
     const job = current.rows[0] && blingSyncJobFromRow(current.rows[0]);
     if (!job) return { ok: false };
-    const attempts = Number(job.attempts || 0) + 1;
-    const nextRunAt = new Date(now.getTime() + blingRetryDelayMs(attempts)).toISOString();
+    const failure = blingJobFailure(job.attempts, errorMessage, now);
     const result = await query(
       `
         update bling_sync_jobs
-        set status = 'failed',
+        set status = $6,
             attempts = $2,
             error_message = $3,
             next_run_at = $4,
@@ -4263,7 +4282,7 @@ export async function markBlingSyncJobFailed(jobId, errorMessage = "") {
         where id = $1
         returning *
       `,
-      [jobId, attempts, String(errorMessage || "").slice(0, 500), nextRunAt, now.toISOString()]
+      [jobId, failure.attempts, String(errorMessage || "").slice(0, 500), failure.nextRunAt, now.toISOString(), failure.stopped ? "stopped" : "failed"]
     );
     const updated = blingSyncJobFromRow(result.rows[0]);
     if (updated.lotId) await setProductBlingAlert(updated.userId, updated.lotId, updated.productId, blingQueueAlertMessage(updated));
@@ -4273,10 +4292,11 @@ export async function markBlingSyncJobFailed(jobId, errorMessage = "") {
   const db = await readDb();
   const job = (db.blingSyncJobs || []).find((item) => item.id === jobId);
   if (!job) return { ok: false };
-  job.status = "failed";
-  job.attempts = Number(job.attempts || 0) + 1;
+  const failure = blingJobFailure(job.attempts, errorMessage, now);
+  job.status = failure.stopped ? "stopped" : "failed";
+  job.attempts = failure.attempts;
   job.errorMessage = String(errorMessage || "").slice(0, 500);
-  job.nextRunAt = new Date(now.getTime() + blingRetryDelayMs(job.attempts)).toISOString();
+  job.nextRunAt = failure.nextRunAt;
   job.updatedAt = now.toISOString();
   const product = db.products.find((item) => item.id === job.productId && item.lotId === job.lotId);
   if (product) {
@@ -4290,9 +4310,9 @@ export async function markBlingSyncJobFailed(jobId, errorMessage = "") {
 export async function transitionWmsBlingEntry(job, status, errorMessage = "") {
   await ensureStore();
   const now = new Date();
-  const attempts = job.attempts + Number(status === "failed");
-  const nextRunAt = status === "failed" ? new Date(now.getTime() + blingRetryDelayMs(attempts)).toISOString() : job.nextRunAt;
-  const updated = { status: status === "failed" ? "wms_failed" : status, attempts, nextRunAt, updatedAt: now.toISOString(), errorMessage: errorMessage.slice(0, 500) };
+  const failure = status === "failed" ? blingJobFailure(job.attempts, errorMessage, now) : null;
+  const { attempts, nextRunAt } = failure || job;
+  const updated = { status: failure ? (failure.stopped ? "wms_stopped" : "wms_failed") : status, attempts, nextRunAt, updatedAt: now.toISOString(), errorMessage: errorMessage.slice(0, 500) };
   if (hasPostgres()) {
     const result = await query(
       `update bling_sync_jobs set status = $4, attempts = $5, next_run_at = $6, updated_at = $7, error_message = $8
@@ -6691,7 +6711,7 @@ export async function undoBagTotalConfirmation({ transferLotId, previous, confir
       // o enfileiramento pode ter gravado o job antes de falhar (resposta perdida): tira o job junto, senao ele
       // moveria pecas ja nao conferidas. Filtra pelo transferLotId do payload (bag de 1 peca usa a chave do item).
       await client.query(
-        "delete from bling_sync_jobs where type = 'stock_transfer' and status in ('pending', 'failed') and payload->>'transferLotId' = $1",
+        "delete from bling_sync_jobs where type = 'stock_transfer' and status in ('pending', 'failed', 'stopped') and payload->>'transferLotId' = $1",
         [transferLotId]
       );
       await client.query("commit");
@@ -6716,7 +6736,7 @@ export async function undoBagTotalConfirmation({ transferLotId, previous, confir
   for (const item of (db.transferItems || []).filter((candidate) => candidate.transferLotId === lot.id)) item.quantidadeConferida = 0;
   // mesmo motivo do Pg: job gravado antes da falha sai na mesma escrita
   db.blingSyncJobs = (db.blingSyncJobs || []).filter((job) => !(
-    job.type === "stock_transfer" && ["pending", "failed"].includes(job.status) && job.payload?.transferLotId === transferLotId
+    job.type === "stock_transfer" && ["pending", "failed", "stopped"].includes(job.status) && job.payload?.transferLotId === transferLotId
   ));
   await writeDb(db);
   return { ok: true };
@@ -11705,7 +11725,10 @@ function blingQueueAlertMessage(job = {}) {
             : job.type === "product_delete"
               ? "Exclusao de produto pendente no Bling"
               : "Produto pendente de envio ao Bling";
-  return [base, job.errorMessage].filter(Boolean).join(": ");
+  const message = [base, job.errorMessage].filter(Boolean).join(": ");
+  return job.status === "stopped"
+    ? `${message.replace(/\.$/, "")}. Envio parado apos ${job.attempts} tentativas. Corrija o motivo e autorize o Bling de novo em Perfil para reenviar.`
+    : message;
 }
 
 function isBlingQueueAlert(message = "") {
@@ -11735,6 +11758,18 @@ function blingSyncJobQueuePriority(job = {}) {
   const statusPriority = ["pending", "wms_pending"].includes(job.status) ? 0 : 10;
   const typePriority = job.type === WMS_BLING_ENTRY_JOB ? -1 : job.type === "product" ? 0 : job.type === "product_delete" ? 1 : 2;
   return statusPriority + typePriority;
+}
+
+// O limite de chamadas do Bling e da conta inteira: o item espera, mas nao gasta tentativa.
+function blingJobFailure(previousAttempts, errorMessage, now) {
+  const rateLimited = isBlingRateLimitFailure(errorMessage);
+  const attempts = Number(previousAttempts || 0) + (rateLimited ? 0 : 1);
+  const delay = rateLimited ? Math.max(RATE_LIMIT_RETRY_MS, blingRetryDelayMs(attempts)) : blingRetryDelayMs(attempts);
+  return {
+    attempts,
+    stopped: !rateLimited && attempts >= MAX_BLING_JOB_ATTEMPTS,
+    nextRunAt: new Date(now.getTime() + delay).toISOString()
+  };
 }
 
 function blingRetryDelayMs(attempts) {
