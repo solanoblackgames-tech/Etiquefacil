@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BlingRateLimiter, getBlingRateLimiter } from "../src/bling-rate-limit.js";
+import { BlingRateLimiter, blingUsageLabel, getBlingRateLimiter, isBlingRateLimitFailure } from "../src/bling-rate-limit.js";
 import { syncBlingProducts, updateExistingBlingProducts } from "../src/bling-api.js";
 
 function fakeClock(limiter) {
@@ -82,4 +82,49 @@ test("a rejected request slot does not prevent resuming after cooldown", async (
   await assert.rejects(limiter.acquire());
   await limiter.sleep(60_000);
   await limiter.acquire();
+});
+
+test("daily limit pauses the account for 30 minutes, not a whole day", async () => {
+  const limiter = new BlingRateLimiter();
+  fakeClock(limiter);
+  const daily = { error: { period: "day" } };
+  assert.throws(() => limiter.onRateLimit({ headers: new Headers() }, daily, 0), { status: 429 });
+  await limiter.sleep(29 * 60_000);
+  await assert.rejects(limiter.acquire(), { status: 429 });
+  await limiter.sleep(60_000);
+  await limiter.acquire();
+  // O Bling ainda recusou: pausa de novo depois de uma unica chamada.
+  assert.throws(() => limiter.onRateLimit({ headers: new Headers() }, daily, 0), { status: 429 });
+  await assert.rejects(limiter.acquire(), { status: 429 });
+});
+
+test("a longer Retry-After from Bling still wins over the daily pause", async () => {
+  const limiter = new BlingRateLimiter();
+  fakeClock(limiter);
+  assert.throws(() => limiter.onRateLimit({ headers: new Headers({ "retry-after": "7200" }) }, { error: { period: "day" } }, 0));
+  await limiter.sleep(60 * 60_000);
+  await assert.rejects(limiter.acquire(), { status: 429 });
+});
+
+test("recognizes only the rate limit messages saved in the queue", () => {
+  assert.equal(isBlingRateLimitFailure("Limite de requisicoes do Bling atingido (429). A sincronizacao sera tentada novamente pela fila."), true);
+  assert.equal(isBlingRateLimitFailure("Erro 429 na API do Bling"), true);
+  for (const message of ["", "SKU 429 nao encontrado no Bling.", "Erro 504 na API do Bling", "Invalid refresh token"]) {
+    assert.equal(isBlingRateLimitFailure(message), false);
+  }
+});
+
+test("counts calls per account and reports the hour and the limit Bling refused", async () => {
+  const lines = [];
+  const limiter = new BlingRateLimiter({ account: "conta-1", log: (line) => lines.push(line) });
+  fakeClock(limiter);
+  await limiter.acquire(blingUsageLabel("DELETE", "/produtos/123"));
+  await limiter.acquire(blingUsageLabel("DELETE", "/produtos/456"));
+  await limiter.acquire(blingUsageLabel("GET", "/produtos"));
+  assert.deepEqual(lines, []);
+  await limiter.sleep(60 * 60_000);
+  await limiter.acquire("GET /depositos");
+  assert.equal(lines[0], "Consumo Bling 2026-10-16T09h conta conta-1: 3 chamadas na hora, 3 no dia (DELETE /produtos/:id=2, GET /produtos=1)");
+  assert.throws(() => limiter.onRateLimit({ headers: new Headers() }, { error: { period: "day" } }, 0), { status: 429 });
+  assert.equal(lines[1], "Bling recusou por limite (429) conta conta-1: periodo day, pausa de 1800 s, 4 chamadas do Etiquefacil no dia 2026-10-16");
 });
