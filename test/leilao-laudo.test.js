@@ -76,11 +76,14 @@ test("re-laudo sem foto mantem a foto", async () => {
   });
 });
 
-test("item comum sem foto continua aceito", async () => {
+test("item comum sem foto e recusado", async () => {
   await withStore(async (store) => {
     const item = await create(store, "AMZ06L0001");
-    const done = await laudo(store, item.code);
-    assert.equal(done.diagnosisPhoto, "");
+    await assert.rejects(() => laudo(store, item.code), /Tire a foto do teste antes de salvar o laudo\./);
+    await laudo(store, item.code, { diagnosisPhoto: PHOTO });
+    const again = await laudo(store, item.code, { diagnosis: "Tela trincada e risco" });
+    assert.equal(again.diagnosisPhoto, PHOTO);
+    assert.equal(again.diagnosis, "Tela trincada e risco");
   });
 });
 
@@ -100,7 +103,7 @@ test("leilao nao transfere", async () => {
 test("item comum continua transferindo (nao pula por leilao)", async () => {
   await withStore(async (store) => {
     const item = await create(store, "AMZ06L0001");
-    const done = await laudo(store, item.code);
+    const done = await laudo(store, item.code, { diagnosisPhoto: PHOTO });
     const result = await store.createOrUpdateTriageTransfer({ userId: "owner-1", item: done, createdByUserId: "owner-1" });
     assert.notEqual(result.reason, "leilao");
   });

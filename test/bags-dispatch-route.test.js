@@ -4,6 +4,8 @@ import { confirmTotalAndQueue, dispatchBagAndSync, receivePieceAndSync, receiveS
 import { bagForceReceiveRefusal, bagManualBlingRefusal, BAG_CLOSE_TOTAL_REFUSAL, BAG_TOTAL_AFTER_PIECES_REFUSAL, BAG_TOTAL_MISMATCH_REFUSAL, BAG_TOTAL_QUEUE_FAILED, BAG_TOTAL_QUEUE_UNDO_FAILED, transferItemsForBling } from "../src/bags.js";
 import { diagnosedLaudo, enqueueThenThrow, lotById, newBag, scan, withBagStore } from "./helpers/bag-store.js";
 
+const FOTO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAAABJRU5ErkJggg==";
+
 // A rota monta server.js inteiro (sessao, Postgres, Bling), o que nao cabe num teste isolado:
 // testamos o helper que a rota usa, com Bling falso e a store real (JSON).
 let serial = 0;
@@ -14,7 +16,7 @@ async function exitBag(store) {
   });
   const item = await store.updateTriageDiagnosis({
     userId: "owner-1", code: created.code, operatorUserId: "operator-1",
-    payload: { diagnosisCondition: "OK_LEILAO", diagnosis: "Aprovado", gradeAvaliada: "A" }
+    payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_LEILAO", diagnosis: "Aprovado", gradeAvaliada: "A" }
   });
   await store.createOrUpdateTriageTransfer({ userId: "owner-1", item, createdByUserId: "operator-1" });
   const bag = await store.createTransferLot({ userId: "owner-1", createdByUserId: "operator-1", bagDestination: "BIDU_LEILAO" });

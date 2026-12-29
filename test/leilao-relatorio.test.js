@@ -127,7 +127,7 @@ test("itens do lote", async () => {
     // Um operador so tem uma etiqueta aberta por vez: laudar cada uma antes de criar a proxima.
     const diagnose = (code, extra = {}) => store.updateTriageDiagnosis({ userId: "owner-1", code, operatorUserId: "owner-1", payload: { diagnosisCondition: CONDITION, diagnosis: "x", serial: `S-${code}`, ...extra } });
     const common = await create("AMZ06L0001");
-    await diagnose(common.code);
+    await diagnose(common.code, { diagnosisPhoto: PHOTO });
     const first = await create("LEI010001");
     await diagnose(first.code, { diagnosisPhoto: PHOTO });
     const second = await create("LEI010002");

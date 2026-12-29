@@ -5,6 +5,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 
+const FOTO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAAABJRU5ErkJggg==";
+
 let triageSerialSequence = 0;
 const completeTriagePayload = (payload = {}) => ({
   serial: `SN-TESTE-${++triageSerialSequence}`,
@@ -87,7 +89,7 @@ test("triage diagnosis creates one waiting transfer from configured deposits", a
       userId: "owner-1",
       code: triageItem.code,
       operatorUserId: "operator-1",
-      payload: { diagnosisCondition: "OK_VENDA_INTERNET", destination: "RMA", diagnosis: "Aprovado" }
+      payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_VENDA_INTERNET", destination: "RMA", diagnosis: "Aprovado" }
     });
 
     const created = await createOrUpdateTriageTransfer({ userId: "owner-1", item: diagnosed, createdByUserId: "operator-1" });
@@ -186,7 +188,7 @@ test("triage transfer marks WMS only for destinations with generated WMS deposit
         userId: "owner-1",
         code: ecommerceItem.code,
         operatorUserId: "operator-1",
-        payload: { diagnosisCondition: "OK_VENDA_INTERNET", destination: "ECOMMERCE", diagnosis: "Aprovado" }
+        payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_VENDA_INTERNET", destination: "ECOMMERCE", diagnosis: "Aprovado" }
       })
     });
     const rmaItem = await createTriageItem({
@@ -202,7 +204,7 @@ test("triage transfer marks WMS only for destinations with generated WMS deposit
         userId: "owner-1",
         code: rmaItem.code,
         operatorUserId: "operator-1",
-        payload: { diagnosisCondition: "NAO_LIGA", destination: "RMA", diagnosis: "RMA" }
+        payload: { diagnosisPhoto: FOTO, diagnosisCondition: "NAO_LIGA", destination: "RMA", diagnosis: "RMA" }
       })
     });
 

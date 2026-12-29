@@ -5,6 +5,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 
+const FOTO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAAABJRU5ErkJggg==";
+
 async function withTriageStore(suffix, run) {
   const originalCwd = process.cwd();
   const originalDatabaseUrl = process.env.DATABASE_URL;
@@ -90,7 +92,7 @@ test("open label rule ignores pending labels created before the rule started", a
 test("scanning a label QR or security seal in the SKU field opens the existing label", async () => {
   await withTriageStore("scan-in-sku", async ({ createTriageItem, updateTriageDiagnosis, readDb }) => {
     const item = await createTriageItem({ userId: "owner-1", createdByUserId: "operator-1", payload: { sku: "SKU-CEL", serial: "SN-CEL-1", securitySealCode: "1000042881758" } });
-    await updateTriageDiagnosis({ userId: "owner-1", code: item.code, operatorUserId: "operator-1", payload: { diagnosisCondition: "OK_FUNCIONANDO" } });
+    await updateTriageDiagnosis({ userId: "owner-1", code: item.code, operatorUserId: "operator-1", payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_FUNCIONANDO" } });
 
     const byMangledQr = await createTriageItem({ userId: "owner-1", createdByUserId: "operator-1", payload: { sku: `HTTPSÇ;;ETIQUEFACIL.COM.BR;LAUDO;${item.code}` } });
     const bySeal = await createTriageItem({ userId: "owner-1", createdByUserId: "operator-1", payload: { sku: "1000042881758" } });
@@ -114,18 +116,18 @@ test("updateTriageDiagnosis saves serial and seal together with the diagnosis", 
       userId: "owner-1",
       code: first.code,
       operatorUserId: "operator-1",
-      payload: { diagnosisCondition: "OK_FUNCIONANDO", serial: "IMEI-1", securitySealCode: "LACRE-1" }
+      payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_FUNCIONANDO", serial: "IMEI-1", securitySealCode: "LACRE-1" }
     });
     assert.equal(saved.serial, "IMEI-1");
     assert.equal(saved.securitySealCode, "LACRE-1");
 
     const second = await createTriageItem({ userId: "owner-1", createdByUserId: "operator-1", payload: { sku: "SKU-CEL" } });
     await assert.rejects(
-      updateTriageDiagnosis({ userId: "owner-1", code: second.code, operatorUserId: "operator-1", payload: { diagnosisCondition: "OK_FUNCIONANDO", serial: "imei-1" } }),
+      updateTriageDiagnosis({ userId: "owner-1", code: second.code, operatorUserId: "operator-1", payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_FUNCIONANDO", serial: "imei-1" } }),
       new RegExp(first.code)
     );
     await assert.rejects(
-      updateTriageDiagnosis({ userId: "owner-1", code: second.code, operatorUserId: "operator-1", payload: { diagnosisCondition: "OK_FUNCIONANDO", serial: "IMEI-2", securitySealCode: "LACRE-1" } }),
+      updateTriageDiagnosis({ userId: "owner-1", code: second.code, operatorUserId: "operator-1", payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_FUNCIONANDO", serial: "IMEI-2", securitySealCode: "LACRE-1" } }),
       /lacre/
     );
   });
@@ -138,7 +140,7 @@ test("updateTriageDiagnosis keeps the diagnosing operator when only a photo is a
       userId: "owner-1",
       code: item.code,
       operatorUserId: "operator-1",
-      payload: { diagnosisCondition: "OK_FUNCIONANDO", diagnosis: "Laudo" }
+      payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_FUNCIONANDO", diagnosis: "Laudo" }
     });
     await new Promise((resolve) => setTimeout(resolve, 5));
     const withPhoto = await updateTriageDiagnosis({
@@ -162,12 +164,12 @@ test("updateTriageDiagnosis requires a serial number", async () => {
     const item = await createTriageItem({ userId: "owner-1", createdByUserId: "operator-1", payload: { sku: "SKU-CEL" } });
 
     await assert.rejects(
-      updateTriageDiagnosis({ userId: "owner-1", code: item.code, operatorUserId: "operator-1", payload: { diagnosisCondition: "OK_FUNCIONANDO" } }),
+      updateTriageDiagnosis({ userId: "owner-1", code: item.code, operatorUserId: "operator-1", payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_FUNCIONANDO" } }),
       /numero de serie/
     );
 
     await updateTriageItemDetails({ userId: "owner-1", code: item.code, payload: { sku: "SKU-CEL", serial: "SN-CEL-1" } });
-    const diagnosed = await updateTriageDiagnosis({ userId: "owner-1", code: item.code, operatorUserId: "operator-1", payload: { diagnosisCondition: "OK_FUNCIONANDO" } });
+    const diagnosed = await updateTriageDiagnosis({ userId: "owner-1", code: item.code, operatorUserId: "operator-1", payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_FUNCIONANDO" } });
     assert.equal(diagnosed.status, "diagnosticado");
   });
 });

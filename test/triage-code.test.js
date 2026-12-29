@@ -5,6 +5,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 
+const FOTO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAAABJRU5ErkJggg==";
+
 function emptyDb() {
   return {
     users: [{ id: "owner-1", name: "Usuario", email: "user@example.com" }],
@@ -100,7 +102,7 @@ test("createTriageItem creates a new label for the same SKU once the previous un
       createdByUserId: "owner-1",
       payload: { sku: "SKU-REPETIDO", serial: "SN-1" }
     });
-    await updateTriageDiagnosis({ userId: "owner-1", code: first.code, operatorUserId: "owner-1", payload: { diagnosisCondition: "OK_FUNCIONANDO" } });
+    await updateTriageDiagnosis({ userId: "owner-1", code: first.code, operatorUserId: "owner-1", payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_FUNCIONANDO" } });
     const second = await createTriageItem({
       userId: "owner-1",
       createdByUserId: "owner-1",
