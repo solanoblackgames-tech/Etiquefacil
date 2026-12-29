@@ -9,6 +9,8 @@ import {
   triageDiagnosisBlockReason
 } from "../src/triage-diagnosis-guard.js";
 
+const FOTO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAAABJRU5ErkJggg==";
+
 const OK = "OK_VENDA_DIRETA";
 const allowedGrade = TRIAGE_STRICT_OK_ALLOWED_GRADES[0];
 
@@ -111,7 +113,7 @@ async function newItem({ createTriageItem }, sku) {
 }
 
 function save(store, item, payload, extra = {}) {
-  return store.updateTriageDiagnosis({ userId: "owner-1", code: item.code, operatorUserId: "operator-1", payload, ...extra });
+  return store.updateTriageDiagnosis({ userId: "owner-1", code: item.code, operatorUserId: "operator-1", payload: { diagnosisPhoto: FOTO, ...payload }, ...extra });
 }
 
 test("salvar OK venda direta sem grade e recusado e nada e gravado", async () => {

@@ -5,6 +5,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 
+const FOTO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAAABJRU5ErkJggg==";
+
 let triageSerialSequence = 0;
 const completeTriagePayload = (payload = {}) => ({
   serial: `SN-TESTE-${++triageSerialSequence}`,
@@ -65,13 +67,13 @@ test("updateTriageDiagnosis stores diagnosis history for the triage item", async
       userId: "owner-1",
       code: item.code,
       operatorUserId: "operator-1",
-      payload: { diagnosisCondition: "OK_FUNCIONANDO", description: "Primeiro laudo", destination: "LOJA" }
+      payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_FUNCIONANDO", description: "Primeiro laudo", destination: "LOJA" }
     });
     await updateTriageDiagnosis({
       userId: "owner-1",
       code: item.code,
       operatorUserId: "operator-1",
-      payload: { diagnosisCondition: "FUNCIONANDO_COM_DETALHES", diagnosis: "Segundo laudo", destination: "VENDA_DIRETA" }
+      payload: { diagnosisPhoto: FOTO, diagnosisCondition: "FUNCIONANDO_COM_DETALHES", diagnosis: "Segundo laudo", destination: "VENDA_DIRETA" }
     });
 
     const history = await listTriageDiagnosisHistory({ userId: "owner-1", code: item.code });
@@ -139,7 +141,7 @@ test("updateTriageDiagnosis allows diagnosis when logistics data is incomplete",
       userId: "owner-1",
       code: item.code,
       operatorUserId: "owner-1",
-      payload: { diagnosisCondition: "OK_FUNCIONANDO", diagnosis: "Laudo aprovado", destination: "VENDA_DIRETA" }
+      payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_FUNCIONANDO", diagnosis: "Laudo aprovado", destination: "VENDA_DIRETA" }
     });
 
     assert.equal(diagnosed.status, "diagnosticado");
@@ -279,7 +281,7 @@ test("triage stats rows can be filtered by lot for export", async () => {
       userId: "owner-1",
       code: first.code,
       operatorUserId: "owner-1",
-      payload: { diagnosisCondition: "OK_VENDA_DIRETA", gradeAvaliada: "A", diagnosis: "Laudo aprovado", destination: "VENDA_DIRETA" }
+      payload: { diagnosisPhoto: FOTO, diagnosisCondition: "OK_VENDA_DIRETA", gradeAvaliada: "A", diagnosis: "Laudo aprovado", destination: "VENDA_DIRETA" }
     });
     const db = await readDb();
     db.transferLots.push({

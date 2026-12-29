@@ -9706,7 +9706,27 @@ function transferBlingActions(lot, canSync) {
   return { kit: Boolean(canSync) && !bag, sync: Boolean(canSync) && !auction && !bag };
 }
 
+function withShownTransferPhotos(lot) {
+  const shown = state.shownTransferPhotos;
+  if (!lot || !Array.isArray(lot.items) || shown?.lotId !== lot.id) return lot;
+  return {
+    ...lot,
+    items: lot.items.map((item) => (item.diagnosisPhoto || item.productPhoto || !shown.photos[item.id]
+      ? item
+      : { ...item, ...shown.photos[item.id] }))
+  };
+}
+
+function rememberShownTransferPhotos(lot) {
+  const photos = {};
+  for (const item of lot?.items || []) {
+    if (item.diagnosisPhoto || item.productPhoto) photos[item.id] = { diagnosisPhoto: item.diagnosisPhoto || "", productPhoto: item.productPhoto || "" };
+  }
+  state.shownTransferPhotos = { lotId: lot?.id, photos };
+}
+
 function renderTransferDetail(lot, { lastCode = "" } = {}) {
+  rememberShownTransferPhotos(lot);
   const canSync = !["operator", "account_admin"].includes(state.user?.role);
   const blingActions = transferBlingActions(lot, canSync);
   const synced = lot.status === "synced";
@@ -10095,7 +10115,8 @@ async function handleTransferDetailSubmit(event) {
       body: JSON.stringify({ code })
     });
     input.value = "";
-    renderTransferDetail(response.lot, { lastCode: code });
+    // A resposta vem sem o conteudo das fotos (leve); reusa as ja mostradas ate o recarregamento abaixo.
+    renderTransferDetail(withShownTransferPhotos(response.lot), { lastCode: code });
     await loadTransferLots(response.lot.id);
     $("#transferScanMessage").style.color = "#0f766e";
     $("#transferScanMessage").textContent = `${response.product.sku} adicionado ao agrupamento.`;
@@ -16251,8 +16272,11 @@ async function handleTriageDetailSubmit(event) {
     const diagnosisPhoto = await readTriageDiagnosisPhoto(form);
     formData.set("diagnosisPhoto", diagnosisPhoto);
     const currentItem = state.triageItems.find((candidate) => candidate.code === code);
-    if (currentItem?.leilao && !String(diagnosisPhoto || "").trim() && !currentItem.hasDiagnosisPhoto && !currentItem.diagnosisPhoto) {
-      throw new Error("Item de leilao precisa da foto do teste.");
+    // Todo laudo exige foto do teste (o servidor recusa igual). Removeu todas as fotos da tela: recusa aqui,
+    // senao o servidor manteria a foto antiga em silencio.
+    const semFoto = !String(diagnosisPhoto || "").trim();
+    if (semFoto && (form.dataset.hadPhoto === "1" || (!currentItem?.hasDiagnosisPhoto && !currentItem?.diagnosisPhoto))) {
+      throw new Error("Tire a foto do teste antes de salvar o laudo.");
     }
     const response = await api(`/api/triage/items/${encodeURIComponent(code)}/diagnosis`, {
       method: "PATCH",

@@ -16,6 +16,7 @@ import { registrarRotasVideoLaudo } from "./triage-videos-rotas.js";
 import { registrarRotasChaveLote } from "./chave-lote.js";
 import { DIAS_RETENCAO_VIDEO } from "./triage-videos.js";
 import { codigoDoScan, pareamentoAgrupamento, registrarRotasCelularAgrupamento } from "./celular-agrupamento.js";
+import { respostaDaBipagemSemFotos } from "./transfer-scan-resposta.js";
 import { leitorCelular, registrarRotasCelularLeitor } from "./celular-leitor.js";
 import { createPublicLaudoHandlers, hostOfUrl, isPublicHost, isValidPublicBaseUrl, resolvePublicBaseUrl } from "./public-laudo.js";
 import { buildAuctionReportPdf, buildAuctionReportRows, buildAuctionReportXlsx } from "./auction-report.js";
@@ -1799,7 +1800,7 @@ app.post("/api/transfer-lots/:transferLotId/scan", requireAuth, requireTransferA
         triageTransferLotId: result.baggedTriageTransferLotId || ""
       });
     }
-    res.json(result);
+    res.json(respostaDaBipagemSemFotos(result));
   } catch (error) {
     sendError(res, error);
   }

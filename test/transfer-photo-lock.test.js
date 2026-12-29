@@ -143,6 +143,70 @@ test("laudo sem foto continua travando; laudo de outra conta ou sem produto expl
   await assert.rejects(scan(store, LAUDO_URL), /nao encontrado/);
 });
 
+// Caso REB-291226-10: foto tirada no laudo e o item bipado pelo SKU (98% das bipagens) entrava sem foto e travava.
+test("bipar o SKU leva a foto do laudo mais recente do mesmo SKU, sem gravar no cadastro", async (t) => {
+  const nova = "data:image/png;base64,iVBORw0KGgo=";
+  const store = await laudoStore(t, {
+    triageItems: [
+      { id: "t1", userId: "owner", code: "LAB-20261216-000039", sku: "TV-65", diagnosisPhoto: PHOTO, status: "diagnosticado", diagnosedAt: "2026-12-16T10:00:00.000Z" },
+      { id: "t2", userId: "owner", code: "LAB-20261229-000001", sku: "TV-65", diagnosisPhoto: nova, status: "diagnosticado", diagnosedAt: "2026-12-29T10:00:00.000Z" },
+      { id: "t3", userId: "outro", code: "LAB-20261230-000001", sku: "TV-65", diagnosisPhoto: "data:image/png;base64,OUTRA", status: "diagnosticado", diagnosedAt: "2026-12-30T10:00:00.000Z" }
+    ]
+  });
+  await scan(store, "TV-65");
+  const [entry] = (await store.getTransferLotDetail("owner", "tl")).items;
+  assert.deepEqual([entry.quantidade, entry.hasPhoto, entry.diagnosisPhoto], [1, true, nova]);
+  assert.equal((await store.readDb()).products[0].diagnosisPhoto, undefined);
+  assert.equal((await release(store)).lot.status, "waiting_store");
+});
+
+test("bipar o SKU prefere o laudo que foi para o mesmo destino do agrupamento", async (t) => {
+  const venda = "data:image/png;base64,VENDA";
+  const rma = "data:image/png;base64,RMA";
+  const store = await laudoStore(t, {
+    triageItems: [
+      { id: "t1", userId: "owner", code: "LAB-20261216-000039", sku: "TV-65", diagnosisPhoto: venda, status: "diagnosticado", diagnosedAt: "2026-12-16T10:00:00.000Z" },
+      { id: "t2", userId: "owner", code: "LAB-20261229-000001", sku: "TV-65", diagnosisPhoto: rma, status: "diagnosticado", diagnosedAt: "2026-12-29T10:00:00.000Z" }
+    ]
+  });
+  const db = await store.readDb();
+  db.transferLots.push(
+    { id: "auto1", userId: "owner", name: "Triagem LAB-20261216-000039", source: "triage", triageItemId: "t1", status: "synced", depositoOrigem: "Geral", depositoDestino: "VENDA DIRETA" },
+    { id: "auto2", userId: "owner", name: "Triagem LAB-20261229-000001", source: "triage", triageItemId: "t2", status: "synced", depositoOrigem: "Geral", depositoDestino: "RMA" }
+  );
+  await store.writeDb(db);
+  await scan(store, "TV-65");
+  const entry = (await store.getTransferLotDetail("owner", "tl")).items.find((item) => item.sku === "TV-65");
+  assert.equal(entry.diagnosisPhoto, venda);
+});
+
+test("bipar o SKU em agrupamento de venda nao leva foto de laudo do RMA", async (t) => {
+  const boa = "data:image/png;base64,BOA";
+  const quebrada = "data:image/png;base64,QUEBRADA";
+  const store = await laudoStore(t, {
+    triageItems: [
+      { id: "t1", userId: "owner", code: "LAB-20261216-000039", sku: "TV-65", destination: "VENDA_B2B", diagnosisPhoto: boa, status: "diagnosticado", diagnosedAt: "2026-12-16T10:00:00.000Z" },
+      { id: "t2", userId: "owner", code: "LAB-20261229-000001", sku: "TV-65", destination: "RMA", diagnosisPhoto: quebrada, status: "diagnosticado", diagnosedAt: "2026-12-29T10:00:00.000Z" }
+    ]
+  });
+  await scan(store, "TV-65");
+  assert.equal((await store.getTransferLotDetail("owner", "tl")).items[0].diagnosisPhoto, boa);
+});
+
+test("bipar o SKU nao troca a foto que a linha ja tem", async (t) => {
+  const tirada = "data:image/png;base64,TIRADA";
+  const store = await laudoStore(t, { items: [item("x", { sku: "TV-65", codigoMl: "ML65", productId: "p1", diagnosisPhoto: tirada })] });
+  await scan(store, "TV-65");
+  const [entry] = (await store.getTransferLotDetail("owner", "tl")).items;
+  assert.deepEqual([entry.quantidade, entry.diagnosisPhoto], [2, tirada]);
+});
+
+test("bipar SKU sem laudo com foto continua travando", async (t) => {
+  const semLaudo = await laudoStore(t, { laudo: { diagnosisPhoto: "" } });
+  await scan(semLaudo, "TV-65");
+  await assert.rejects(release(semLaudo), /Falta foto em 1 item: TV-65/);
+});
+
 test("agrupamento fechado antes da trava segue o fluxo", async (t) => {
   const store = await withStore(t, { status: "waiting_store", items: [item("a")] });
   const lot = await store.getTransferLotDetail("owner", "tl");
@@ -197,6 +261,26 @@ test("trava de foto no PostgreSQL", { skip: !process.env.TRANSFER_LIST_TEST_DATA
   const again = (await store.scanTransferLot({ ...args, code: LAUDO_URL })).lot.items.find((entry) => entry.sku === "P2");
   assert.deepEqual([again.quantidade, again.diagnosisPhoto, again.productId, again.triageItemId], [1, PHOTO, "pf-p2", null]);
   await assert.rejects(store.scanTransferLot({ ...args, code: "LAB-20261216-000999" }), /Laudo .* nao encontrado/);
+  // Bipado pelo SKU: a linha nova leva a foto do laudo do mesmo SKU, preferindo o que foi para o mesmo destino (RMA).
+  await store.deleteTransferLotItem({ ...args, itemId: again.id });
+  const outra = "data:image/png;base64,VENDA";
+  const c2 = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await c2.connect();
+  try {
+    await c2.query("delete from transfer_lots where id in ('pf-auto1', 'pf-auto2')");
+    await c2.query("delete from triage_items where id = 'pf-t2'");
+    await c2.query(`insert into triage_items (id, user_id, code, sku, diagnosis_photo, status, diagnosed_at)
+      values ('pf-t2', 'pf-owner', 'LAB-20261229-000001', 'P2', '${outra}', 'diagnosticado', now())`);
+    await c2.query("update triage_items set diagnosed_at = now() - interval '1 day' where id = 'pf-t1'");
+    await c2.query(`insert into transfer_lots (id, user_id, name, deposito_origem, deposito_destino, status, source, triage_item_id) values
+      ('pf-auto1', 'pf-owner', 'Triagem 1', 'Geral', 'RMA', 'synced', 'triage', 'pf-t1'),
+      ('pf-auto2', 'pf-owner', 'Triagem 2', 'Geral', 'Venda Direta', 'synced', 'triage', 'pf-t2')`);
+  } finally {
+    await c2.end();
+  }
+  await store.scanTransferLot({ ...args, code: "P2" });
+  const bySku = (await store.getTransferLotDetail("pf-owner", "pf-tl")).items.find((entry) => entry.sku === "P2");
+  assert.deepEqual([bySku.quantidade, bySku.diagnosisPhoto], [1, PHOTO]);
   assert.equal((await store.releaseTransferLotForStore(args)).lot.status, "waiting_store");
   await assert.rejects(store.setTransferItemPhoto({ ...args, itemId: "pf-2", photo: PHOTO }), /ja fechado/);
   await assert.rejects(store.scanTransferLot({ ...args, code: "P1" }), /ja fechado/);

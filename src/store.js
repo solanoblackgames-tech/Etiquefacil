@@ -2502,6 +2502,8 @@ async function hydrateTriageInputPrice(userId, item) {
   return previousPrice ? { ...item, valorUnit: previousPrice } : item;
 }
 
+export const TRIAGE_PHOTO_REQUIRED = "Tire a foto do teste antes de salvar o laudo.";
+
 export async function updateTriageDiagnosis({ userId, code, operatorUserId = null, payload = {}, settings = null, photoOnly = false }) {
   await ensureStore();
   const diagnosisCondition = normalizeTriageDiagnosisCondition(payload.diagnosisCondition ?? payload.diagnosis_condition);
@@ -2512,11 +2514,9 @@ export async function updateTriageDiagnosis({ userId, code, operatorUserId = nul
   const diagnosis = String(payload.diagnosis ?? payload.description ?? payload.descricaoDiagnostico ?? payload.descricao_diagnostico ?? "").trim();
   let diagnosisPhoto = normalizeTriageDiagnosisPhoto(payload.diagnosisPhoto ?? payload.photo ?? payload.foto ?? "");
   const currentItem = await getTriageItem(userId, code);
-  if (currentItem.leilao) {
-    // Item de leilao exige foto do teste; um novo laudo sem foto mantem a atual.
-    if (!diagnosisPhoto) diagnosisPhoto = normalizeTriageDiagnosisPhoto(currentItem.diagnosisPhoto || "");
-    if (!diagnosisPhoto) throw new Error("Item de leilao precisa da foto do teste.");
-  }
+  // Todo laudo exige foto do teste (sem ela o agrupamento trava no fechamento); salvar de novo sem foto mantem a atual.
+  if (!diagnosisPhoto) diagnosisPhoto = normalizeTriageDiagnosisPhoto(currentItem.diagnosisPhoto || "");
+  if (!diagnosisPhoto) throw new Error(currentItem.leilao ? "Item de leilao precisa da foto do teste." : TRIAGE_PHOTO_REQUIRED);
   const gradeAvaliada = normalizeGradeValue(payload.gradeAvaliada ?? payload.grade_avaliada ?? payload.gradeTestada ?? payload.grade_testada ?? payload.grade);
   // "OK venda direta" so sai com grade aceita e sem detalhe na descricao. Adicionar foto a um laudo ja salvo nao reabre isso.
   if (!photoOnly) {
@@ -6452,11 +6452,17 @@ export async function scanTransferLot({ userId, transferLotId, code, externalPro
     };
   }
 
-  const product = isAuctionGrouping(lot)
+  let product = isAuctionGrouping(lot)
     ? findAuctionGroupingTriageProduct(db, userId, normalized, lot.id) || findTransferProduct(db, userId, normalized) || normalizedExternalProduct
     : findTransferProduct(db, userId, normalized) || findLaudoTransferProductJson(db, userId, normalized) || normalizedExternalProduct;
   if (!product) throw notFound(isAuctionGrouping(lot) ? "Produto nao encontrado. Bipe uma etiqueta de triagem ou SKU valido." : "Produto nao encontrado nos lotes deste usuario.");
   const existing = findExistingTransferItem(db.transferItems || [], lot.id, product);
+  // Bipou SKU/EAN (o comum na operacao) e a linha esta sem foto: leva a foto do laudo mais recente do mesmo SKU.
+  // Copia o produto: o objeto pode ser o proprio cadastro do banco e nao deve ganhar a foto.
+  if (!isAuctionGrouping(lot) && !product.diagnosisPhoto && !existing?.diagnosisPhoto) {
+    const photo = latestLaudoPhotoForSkuJson(db, userId, product.sku, lot.depositoDestino);
+    if (photo) product = { ...product, diagnosisPhoto: photo };
+  }
   const now = new Date().toISOString();
   if (existing) {
     if (isAuctionGrouping(lot) && product.triageItemId) throw new Error("Esta etiqueta de triagem ja esta neste agrupamento.");
@@ -10888,7 +10894,7 @@ async function scanTransferLotPg({ userId, transferLotId, code, externalProduct 
     if (lot.status === "synced") throw new Error("Este lote ja foi enviado ao Bling.");
     if (lot.status !== "open") throw new Error(TRANSFER_CLOSED_SCAN_REFUSAL);
 
-    const product = isAuctionGrouping(lot)
+    let product = isAuctionGrouping(lot)
       ? await findPgAuctionGroupingTriageProduct(client, userId, code, lot.id) || await findPgTransferProduct(client, userId, code) || externalProduct
       : await findPgTransferProduct(client, userId, code) || await findPgLaudoTransferProduct(client, userId, code) || externalProduct;
     if (!product) throw notFound(isAuctionGrouping(lot) ? "Produto nao encontrado. Bipe uma etiqueta de triagem ou SKU valido." : "Produto nao encontrado nos lotes deste usuario.");
@@ -10910,6 +10916,24 @@ async function scanTransferLotPg({ userId, transferLotId, code, externalProduct 
         [lot.id, code]
       );
     const existing = itemResult.rows[0] && transferItemFromRow(itemResult.rows[0]);
+    // Bipou SKU/EAN (o comum na operacao) e a linha esta sem foto: leva a foto do laudo mais recente do mesmo SKU,
+    // preferindo um laudo que foi para o mesmo deposito; depois, RMA so com RMA (nao leva foto de peca quebrada para venda).
+    if (!isAuctionGrouping(lot) && !product.diagnosisPhoto && !existing?.diagnosisPhoto && product.sku) {
+      const photo = await client.query(
+        `select ti.diagnosis_photo from triage_items ti
+         where ti.user_id = $1 and upper(trim(ti.sku)) = upper(trim($2)) and coalesce(ti.diagnosis_photo, '') <> ''
+         order by exists (
+             select 1 from transfer_lots tl
+             where tl.triage_item_id = ti.id and tl.source = 'triage'
+               and upper(trim(tl.deposito_destino)) = upper(trim($3))
+           ) desc,
+           (upper(coalesce(ti.destination, '')) = 'RMA') = (upper(coalesce($3, '')) like '%RMA%') desc,
+           ti.diagnosed_at desc nulls last
+         limit 1`,
+        [userId, product.sku, lot.depositoDestino || ""]
+      );
+      if (photo.rows[0]?.diagnosis_photo) product = { ...product, diagnosisPhoto: photo.rows[0].diagnosis_photo };
+    }
     const now = new Date().toISOString();
     if (existing) {
       if (isAuctionGrouping(lot) && product.triageItemId) throw new Error("Esta etiqueta de triagem ja esta neste agrupamento.");
@@ -13129,6 +13153,19 @@ function laudoProductCode(laudo, triageCode) {
 function productFromLaudo(laudo, productCode, product) {
   if (!product) throw notFound(`O SKU ${productCode} do laudo ${laudo.code} nao esta nos seus lotes. Bipe o SKU do produto.`);
   return { ...product, diagnosisPhoto: laudo.diagnosisPhoto || "" };
+}
+
+function latestLaudoPhotoForSkuJson(db, userId, sku, depositoDestino = "") {
+  const wanted = normalizeCode(sku);
+  if (!wanted) return "";
+  const destino = normalizeCode(depositoDestino);
+  const mesmoDestino = (laudo) => Boolean(destino) && (db.transferLots || []).some((lot) =>
+    lot.triageItemId === laudo.id && lot.source === "triage" && normalizeCode(lot.depositoDestino) === destino);
+  const laudos = (db.triageItems || [])
+    .filter((item) => item.userId === userId && normalizeCode(item.sku) === wanted && item.diagnosisPhoto)
+    .map((item) => ({ item, mesmo: mesmoDestino(item) ? 1 : 0, classe: (normalizeCode(item.destination) === "RMA") === destino.includes("RMA") ? 1 : 0 }))
+    .sort((a, b) => (b.mesmo - a.mesmo) || (b.classe - a.classe) || String(b.item.diagnosedAt || "").localeCompare(String(a.item.diagnosedAt || "")));
+  return laudos[0]?.item.diagnosisPhoto || "";
 }
 
 function findLaudoTransferProductJson(db, userId, code) {
