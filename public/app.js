@@ -9753,7 +9753,7 @@ function renderTransferDetail(lot, { lastCode = "" } = {}) {
         <button type="button" data-print-transfer-qr="${escapeHtml(lot.id)}" ${!lot.items.length ? "disabled" : ""}>Imprimir QR do agrupamento</button>
         ${lot.bagExit
           ? `<button type="button" data-dispatch-transfer="${escapeHtml(lot.id)}" ${lot.dispatchedAt || cdLocked || !lot.items.length ? "disabled" : ""}>Registrar saida</button>`
-          : `<button type="button" data-release-transfer="${escapeHtml(lot.id)}" ${synced || cdLocked || !lot.items.length || transferItemsMissingPhoto(lot).length ? "disabled" : ""}>${auction ? "Fechar agrupamento" : lot.wmsEnabled ? "Liberar para WMS" : lot.source === "triage" ? "Liberar para aceite" : "Liberar para loja"}</button>`}
+          : `<button type="button" data-release-transfer="${escapeHtml(lot.id)}" ${synced || cdLocked || !lot.items.length || transferItemsMissingPhoto(lot).length ? "disabled" : ""}>${auction ? "Fechar agrupamento" : lot.wmsEnabled ? "Liberar para WMS" : lot.source === "triage" ? "Liberar para aceite" : "Liberar agrupamento"}</button>`}
         ${bagCloseMissingMarkup(lot)}
         ${lot.bagDestination && lot.status === "open" ? `<button type="button" class="ghost danger" data-delete-bag="${escapeHtml(lot.id)}">Excluir bag</button>` : ""}
         ${auction || lot.bagExit ? "" : `<a class="button-link" href="${escapeHtml(transferReceivePath(lot))}">${lot.wmsEnabled ? "Alocar produto" : lot.source === "triage" ? "Aceitar entrada fisica" : "Abrir conferencia da loja"}</a>`}
@@ -10050,7 +10050,7 @@ function transferStatusLabel(status, lot = {}) {
   }
   return ({
     open: "CD montando",
-    waiting_store: "Liberada para loja",
+    waiting_store: "Agrupamento liberado",
     checking: "Loja conferindo",
     ready_sync: "Conferida",
     divergent: "Divergente",
@@ -10064,7 +10064,7 @@ function isTransferReleasedForStore(status) {
 
 function transferReleasedIconMarkup(lot = {}) {
   if (!isTransferReleasedForStore(lot.status)) return "";
-  const label = lot.wmsEnabled ? "Aguardando alocacao WMS" : lot.source === "triage" ? "Aguardando aceite de estoque" : "Liberada para loja";
+  const label = lot.wmsEnabled ? "Aguardando alocacao WMS" : lot.source === "triage" ? "Aguardando aceite de estoque" : "Agrupamento liberado";
   return `<span class="transfer-store-check" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">&#10003;</span>`;
 }
 
@@ -10210,7 +10210,7 @@ async function releaseTransferLot(transferLotId, button) {
     renderTransferDetail(response.lot);
     await loadTransferLots(transferLotId);
     $("#transferScanMessage").style.color = "#0f766e";
-    $("#transferScanMessage").textContent = auction ? "Agrupamento de leilao fechado." : lot?.wmsEnabled ? "Estrutura liberada para entrada WMS." : triageTransfer ? "Estrutura liberada para aceite de estoque." : "Estrutura liberada para a loja.";
+    $("#transferScanMessage").textContent = auction ? "Agrupamento de leilao fechado." : lot?.wmsEnabled ? "Estrutura liberada para entrada WMS." : triageTransfer ? "Estrutura liberada para aceite de estoque." : "Agrupamento liberado.";
   } catch (error) {
     $("#transferScanMessage").style.color = "";
     $("#transferScanMessage").textContent = error.message;
