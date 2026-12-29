@@ -14946,6 +14946,17 @@ function triageLabelCompleteTvOutline() {
   `;
 }
 
+// Quadradinhos vazios para o operador marcar a caneta o que acompanha o produto (nada fica gravado no laudo).
+const TRIAGE_LABEL_CHECKLIST = ["Cabo/Fonte", "Controle", "Manuais", "Base/Pé"];
+
+function triageLabelCompleteChecklist() {
+  return `
+    <div class="triage-label-complete-checklist">
+      ${TRIAGE_LABEL_CHECKLIST.map((label) => `<div><i></i><strong>${escapeHtml(label)}</strong></div>`).join("")}
+    </div>
+  `;
+}
+
 function triageLabelCompleteBarcodes(item = {}) {
   return [
     triageLabelCompleteBarcodeBlock("SKU", item.sku),
@@ -14984,6 +14995,7 @@ function triageLabelCompleteMarkup(item = {}) {
         ${triageLabelCompleteMeta(item)}
         ${triageLabelCompleteTvOutline()}
       </div>
+      ${triageLabelCompleteChecklist()}
       <div class="triage-label-complete-codes">
         ${triageLabelCompleteBarcodes(item)}
       </div>
