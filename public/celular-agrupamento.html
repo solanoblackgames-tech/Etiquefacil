@@ -28,6 +28,13 @@
     li { display: flex; align-items: center; justify-content: space-between; gap: 10px; background: #fff; border-radius: 10px; padding: 10px; border: 1px solid #e5e7eb; }
     li.erro { border-color: #dc2626; }
     li.desfeito span { text-decoration: line-through; color: #6b7280; }
+    #faltam { display: none; gap: 8px; }
+    #faltam.tem { display: grid; }
+    #faltam h2 { font-size: 18px; margin: 0; color: #9a3412; }
+    #faltam li { border-color: #fdba74; background: #fff7ed; }
+    .foto { flex: none; padding: 12px; font-size: 16px; font-weight: 700; border-radius: 10px; background: #2563eb; color: #fff; cursor: pointer; }
+    .foto.desativado { background: #9ca3af; pointer-events: none; }
+    .foto input { display: none; }
     li button { padding: 8px 12px; font-size: 15px; border-radius: 8px; border: 1px solid #dc2626; background: #fff; color: #b91c1c; }
   </style>
 </head>
@@ -43,6 +50,10 @@
       <button class="botao sec" id="fechar" type="button">Fechar câmera</button>
     </div>
     <div id="msg"></div>
+    <section id="faltam">
+      <h2 id="faltamTitulo"></h2>
+      <ul id="faltamLista"></ul>
+    </section>
     <ul id="lista"></ul>
   </main>
   <script>
@@ -83,8 +94,66 @@
         setTimeout(function () { document.body.className = ""; }, 700);
         if (ok) { vibrar(80); bip(true); } else { vibrar([200, 100, 200]); bip(false); }
       }
+      // Mesma compressao do app: 1280px, JPEG 0.82.
+      function comprimir(file) {
+        return new Promise(function (resolve, reject) {
+          var url = URL.createObjectURL(file), img = new Image();
+          img.onload = function () {
+            var w = img.naturalWidth, h = img.naturalHeight, escala = Math.min(1, 1280 / Math.max(w, h));
+            var canvas = document.createElement("canvas");
+            canvas.width = Math.max(1, Math.round(w * escala));
+            canvas.height = Math.max(1, Math.round(h * escala));
+            canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+            URL.revokeObjectURL(url);
+            resolve(canvas.toDataURL("image/jpeg", 0.82));
+          };
+          img.onerror = function () { URL.revokeObjectURL(url); reject(new Error("Nao foi possivel abrir a foto.")); };
+          img.src = url;
+        });
+      }
+      var semFoto = [], semFotoDesenhada = null, fotoEnviando = false;
+      function desenharFaltam() {
+        var chave = JSON.stringify([semFoto, fotoEnviando, vencido]);
+        if (chave === semFotoDesenhada) return;
+        semFotoDesenhada = chave;
+        el("faltam").className = semFoto.length ? "tem" : "";
+        el("faltamTitulo").textContent = "Faltam fotos: " + semFoto.length;
+        var ul = el("faltamLista");
+        ul.textContent = "";
+        semFoto.forEach(function (item) {
+          var li = document.createElement("li"), t = document.createElement("span");
+          t.textContent = item.sku + (item.descricao ? " - " + item.descricao : "");
+          var botao = document.createElement("label"), arquivo = document.createElement("input");
+          botao.className = "foto" + (fotoEnviando || vencido ? " desativado" : "");
+          botao.textContent = "📷 Tirar foto";
+          arquivo.type = "file"; arquivo.accept = "image/*"; arquivo.setAttribute("capture", "environment");
+          arquivo.disabled = fotoEnviando || vencido;
+          arquivo.addEventListener("change", function () {
+            var file = arquivo.files && arquivo.files[0];
+            arquivo.value = "";
+            if (file) enviarFoto(item, file);
+          });
+          botao.appendChild(arquivo);
+          li.appendChild(t); li.appendChild(botao); ul.appendChild(li);
+        });
+      }
+      function enviarFoto(item, file) {
+        if (fotoEnviando || vencido) return;
+        fotoEnviando = true; desenharFaltam();
+        msg.textContent = "Enviando foto de " + item.sku + "...";
+        comprimir(file).then(function (foto) {
+          return chamar("/foto", { itemId: item.id, foto: foto });
+        }).then(function (d) {
+          resumo(d.lot);
+          resultado(true, "Foto salva: " + item.sku);
+        }).catch(function (e) {
+          resultado(false, e.message || "Erro ao enviar a foto.");
+        }).then(function () { fotoEnviando = false; desenharFaltam(); });
+      }
       function resumo(lot) {
         if (!lot) return;
+        semFoto = lot.semFoto || [];
+        desenharFaltam();
         var bag = !!lot.bagDestination;
         if (bag !== emBag) { emBag = bag; desenharLista(); }
         titulo.textContent = "📦 " + (lot.name || "Agrupamento");
@@ -97,6 +166,7 @@
         statusEl.textContent = mensagem || "QR vencido, gere outro no PC.";
         campo.disabled = true; botaoCamera.disabled = true;
         fecharCamera();
+        desenharFaltam();
         document.querySelectorAll("li button").forEach(function (b) { b.disabled = true; });
       }
       function chamar(caminho, corpo) {
@@ -175,7 +245,7 @@
         campo.blur(); campo.focus();
       });
       document.addEventListener("click", function (ev) {
-        if (ev.target.closest("button, a, input, video")) return;
+        if (ev.target.closest("button, a, input, label, video")) return;
         foco();
       });
       document.addEventListener("visibilitychange", function () { if (!document.hidden) foco(); });

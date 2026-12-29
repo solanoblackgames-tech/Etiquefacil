@@ -5241,14 +5241,17 @@ const TRANSFER_ITEM_COLUMNS_WITHOUT_PHOTO = `
   ti.triage_destination, ti.quantidade, ti.quantidade_conferida, ti.wms_location,
   ti.force_reason, ti.force_code, ti.force_at, ti.created_at`;
 
-function transferItemsWithTriageCodeQuery(whereClause, { photos = true } = {}) {
+// photoFacts: diz quais itens tem foto valida (trava do fechamento), com ou sem o conteudo das fotos.
+function transferItemsWithTriageCodeQuery(whereClause, { photos = true, photoFacts = photos } = {}) {
   return `
     select ${photos ? "ti.*" : TRANSFER_ITEM_COLUMNS_WITHOUT_PHOTO},
       coalesce(nullif(ti.triage_code, ''), tri.code, '') as triage_code,
       coalesce(tri.descricao, '') as triage_descricao,
       coalesce(tri.security_seal_code, '') as security_seal_code
+      ${photoFacts ? `, coalesce(p.foto, '') as product_photo, (coalesce(tri.diagnosis_photo, '') <> '') as has_triage_photo` : ""}
     from transfer_items ti
     left join triage_items tri on tri.id = ti.triage_item_id
+    ${photoFacts ? "left join products p on p.id = ti.product_id" : ""}
     where ${whereClause}
   `;
 }
@@ -5332,7 +5335,89 @@ function transferItemWithoutPhoto(item) {
   return { ...item, diagnosisPhoto: "", hasDiagnosisPhoto: Boolean(item.diagnosisPhoto || item.hasDiagnosisPhoto) };
 }
 
-export async function getTransferLotDetail(userId, transferLotId) {
+/**
+ * Trava de foto do agrupamento: cada item precisa de uma foto antes de fechar.
+ * Vale a foto tirada no agrupamento, a do laudo ou a do cadastro do produto (link ou imagem de verdade).
+ */
+const PRODUCT_PHOTO_RE = /^(https?:\/\/\S+|data:image\/)/i;
+
+function transferItemPhotoFacts(item, { productPhoto = "", hasTriagePhoto = false } = {}) {
+  const photo = String(productPhoto || "").trim();
+  const usable = PRODUCT_PHOTO_RE.test(photo);
+  return {
+    productPhoto: usable ? photo : "",
+    hasPhoto: Boolean(item.diagnosisPhoto || item.hasDiagnosisPhoto || hasTriagePhoto || usable)
+  };
+}
+
+function transferItemsWithPhotoFactsJson(db, transferLotId) {
+  return (db.transferItems || []).filter((item) => item.transferLotId === transferLotId).map((item) => ({
+    ...item,
+    ...transferItemPhotoFacts(item, {
+      productPhoto: item.productId ? (db.products || []).find((product) => product.id === item.productId)?.foto : "",
+      hasTriagePhoto: Boolean(item.triageItemId && (db.triageItems || []).find((triage) => triage.id === item.triageItemId)?.diagnosisPhoto)
+    })
+  }));
+}
+
+/** Motivo para nao fechar um agrupamento aberto, ou "" se pode. Ja fechados antes da trava seguem o fluxo normal. */
+export function transferMissingPhotoRefusal(lot) {
+  if (!lot || lot.status !== "open") return "";
+  const missing = (lot.items || []).filter((item) => !item.hasPhoto);
+  if (!missing.length) return "";
+  const skus = missing.slice(0, 10).map((item) => item.sku || item.codigoMl).join(", ");
+  const rest = missing.length > 10 ? ` e mais ${missing.length - 10}` : "";
+  return `Nao da para fechar sem foto. ${missing.length === 1 ? "Falta foto em 1 item" : `Faltam fotos em ${missing.length} itens`}: ${skus}${rest}.`;
+}
+
+function assertTransferPhotos(lot) {
+  const refusal = transferMissingPhotoRefusal(lot);
+  if (refusal) throw Object.assign(new Error(refusal), { status: 409 });
+}
+
+/** Grava a foto de um item enquanto o agrupamento esta aberto. A foto do laudo nunca e trocada por aqui. */
+export async function setTransferItemPhoto({ userId, transferLotId, itemId, photo }) {
+  await ensureStore();
+  const value = normalizeTriageDiagnosisPhoto(photo);
+  if (!value) throw new Error("Envie a foto do item.");
+  const refuse = (lot, item) => {
+    if (!lot) throw notFound("Lote de transferencia nao encontrado.");
+    if (lot.status !== "open") throw new Error("Agrupamento ja fechado. A foto so entra enquanto ele esta aberto.");
+    if (!item) throw notFound("Item nao encontrado no lote.");
+    if (item.triageItemId && item.diagnosisPhoto) throw new Error("Este item ja tem a foto do laudo.");
+  };
+  if (hasPostgres()) {
+    const client = await getPgPool().connect();
+    try {
+      await client.query("begin");
+      const lotResult = await client.query("select * from transfer_lots where id = $1 and user_id = $2 limit 1 for update", [transferLotId, userId]);
+      const lot = lotResult.rows[0] && transferLotFromRow(lotResult.rows[0]);
+      const itemResult = lot
+        ? await client.query("select * from transfer_items where id = $1 and transfer_lot_id = $2 limit 1 for update", [itemId, lot.id])
+        : { rows: [] };
+      refuse(lot, itemResult.rows[0] && transferItemFromRow(itemResult.rows[0]));
+      await client.query("update transfer_items set diagnosis_photo = $3 where id = $1 and transfer_lot_id = $2", [itemId, lot.id, value]);
+      await client.query("commit");
+    } catch (error) {
+      await client.query("rollback");
+      throw error;
+    } finally {
+      client.release();
+    }
+    return { lot: await getTransferLotDetail(userId, transferLotId) };
+  }
+
+  const db = await readDb();
+  const lot = (db.transferLots || []).find((item) => item.id === transferLotId && item.userId === userId);
+  const item = lot && (db.transferItems || []).find((candidate) => candidate.id === itemId && candidate.transferLotId === lot.id);
+  refuse(lot, item);
+  item.diagnosisPhoto = value;
+  await writeDb(db);
+  return { lot: await getTransferLotDetail(userId, transferLotId) };
+}
+
+/** photos: false = consulta periodica (PC e celular a cada 5s): sem o conteudo das fotos, so quem tem. */
+export async function getTransferLotDetail(userId, transferLotId, { photos = true } = {}) {
   await ensureStore();
   if (hasPostgres()) {
     await ensureTransferItemWmsColumnsPg();
@@ -5340,7 +5425,7 @@ export async function getTransferLotDetail(userId, transferLotId) {
     const lot = lotResult.rows[0] && transferLotFromRow(lotResult.rows[0]);
     if (!lot) return null;
     const [items, reports] = await Promise.all([
-      query(`${transferItemsWithTriageCodeQuery("ti.transfer_lot_id = $1")} order by ti.created_at asc`, [lot.id]),
+      query(`${transferItemsWithTriageCodeQuery("ti.transfer_lot_id = $1", { photos, photoFacts: true })} order by ti.created_at asc`, [lot.id]),
       query("select * from transfer_divergence_reports where transfer_lot_id = $1 order by created_at desc", [lot.id])
     ]);
     return summarizeTransferLot(lot, items.rows.map(transferItemFromRow), reports.rows.map(transferDivergenceReportFromRow), await bagSettingsFor(userId, [lot]));
@@ -5349,7 +5434,8 @@ export async function getTransferLotDetail(userId, transferLotId) {
   const db = await readDb();
   const lot = (db.transferLots || []).find((item) => item.id === transferLotId && item.userId === userId);
   if (!lot) return null;
-  return summarizeTransferLot(lot, db.transferItems || [], db.transferDivergenceReports || [], await bagSettingsFor(userId, [lot]));
+  const items = transferItemsWithPhotoFactsJson(db, lot.id);
+  return summarizeTransferLot(lot, photos ? items : items.map(transferItemWithoutPhoto), db.transferDivergenceReports || [], await bagSettingsFor(userId, [lot]));
 }
 
 export async function getTriageTransferLot(userId, triageItemId) {
@@ -6323,6 +6409,9 @@ export async function createOrUpdateTriageTransfer({ userId, item, createdByUser
   return { status, lot: summarizeTransferLot(lot, db.transferItems || []) };
 }
 
+// Aba antiga aberta no PC nao pode colocar item (sem foto) num agrupamento ja fechado.
+const TRANSFER_CLOSED_SCAN_REFUSAL = "Agrupamento ja fechado. Nao aceita mais bipagem.";
+
 export async function scanTransferLot({ userId, transferLotId, code, externalProduct = null }) {
   await ensureStore();
   let normalized = normalizeCode(code);
@@ -6339,6 +6428,7 @@ export async function scanTransferLot({ userId, transferLotId, code, externalPro
   const lot = (db.transferLots || []).find((item) => item.id === transferLotId && item.userId === userId);
   if (!lot) throw notFound("Lote de transferencia nao encontrado.");
   if (lot.status === "synced") throw new Error("Este lote ja foi enviado ao Bling.");
+  if (!lot.bagDestination && lot.status !== "open") throw new Error(TRANSFER_CLOSED_SCAN_REFUSAL);
 
   if (lot.bagDestination) {
     if (lot.status !== "open") throw new Error(BAG_RELEASED_SCAN_REFUSAL);
@@ -6382,9 +6472,10 @@ export async function scanTransferLot({ userId, transferLotId, code, externalPro
 export async function releaseTransferLotForStore({ userId, transferLotId }) {
   await ensureStore();
   if (hasPostgres()) {
-    const existing = await getTransferLotDetail(userId, transferLotId);
+    const existing = await getTransferLotDetail(userId, transferLotId, { photos: false });
     if (existing) await bagRefusalForBaggedLotPg({ query }, existing);
     if (existing?.bagExit) throw new Error(EXIT_BAG_RELEASE_REFUSAL);
+    assertTransferPhotos(existing);
     const nextStatus = isAuctionGrouping(existing) ? "ready_sync" : "waiting_store";
     const result = await query(
       "update transfer_lots set status = $3 where id = $1 and user_id = $2 and status <> 'synced' and status <> 'bagged' returning *",
@@ -6406,6 +6497,7 @@ export async function releaseTransferLotForStore({ userId, transferLotId }) {
   if (lot.bagDestination && (await bagSettingsFor(userId, [lot]))?.destinations?.some((d) => d.code === lot.bagDestination && d.exit)) {
     throw new Error(EXIT_BAG_RELEASE_REFUSAL);
   }
+  assertTransferPhotos({ ...lot, items: transferItemsWithPhotoFactsJson(db, lot.id) });
   lot.status = isAuctionGrouping(lot) ? "ready_sync" : "waiting_store";
   await writeDb(db);
   return { lot: summarizeTransferLot(lot, db.transferItems || [], [], await bagSettingsFor(userId, [lot])) };
@@ -10793,6 +10885,7 @@ async function scanTransferLotPg({ userId, transferLotId, code, externalProduct 
     const lot = lotResult.rows[0] && transferLotFromRow(lotResult.rows[0]);
     if (!lot) throw notFound("Lote de transferencia nao encontrado.");
     if (lot.status === "synced") throw new Error("Este lote ja foi enviado ao Bling.");
+    if (lot.status !== "open") throw new Error(TRANSFER_CLOSED_SCAN_REFUSAL);
 
     const product = isAuctionGrouping(lot)
       ? await findPgAuctionGroupingTriageProduct(client, userId, code, lot.id) || await findPgTransferProduct(client, userId, code) || externalProduct
@@ -15522,6 +15615,10 @@ function transferItemFromRow(row) {
     diagnosisCondition: row.diagnosis_condition || "",
     diagnosisPhoto: row.diagnosis_photo || "",
     hasDiagnosisPhoto: row.has_diagnosis_photo === undefined ? Boolean(row.diagnosis_photo) : Boolean(row.has_diagnosis_photo),
+    ...(row.product_photo === undefined ? {} : transferItemPhotoFacts(
+      { diagnosisPhoto: row.diagnosis_photo, hasDiagnosisPhoto: row.has_diagnosis_photo },
+      { productPhoto: row.product_photo, hasTriagePhoto: Boolean(row.has_triage_photo) }
+    )),
     triageDestination: row.triage_destination || "",
     quantidade: Number(row.quantidade || 0),
     quantidadeConferida: Number(row.quantidade_conferida || 0),

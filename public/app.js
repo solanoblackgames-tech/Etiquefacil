@@ -481,6 +481,7 @@ function bindEvents() {
   $("#transferLots").addEventListener("click", handleTransferLotsClick);
   $("#transferDetail").addEventListener("submit", handleTransferDetailSubmit);
   $("#transferDetail").addEventListener("click", handleTransferDetailClick);
+  $("#transferDetail").addEventListener("change", handleTransferPhotoChange);
   $("#expeditionOrderForm")?.addEventListener("submit", createExpeditionOrder);
   $("#expeditionOrderForm select[name='storeKey']")?.addEventListener("change", handleExpeditionStoreChange);
   $("#expeditionOrders")?.addEventListener("click", handleExpeditionOrdersClick);
@@ -9746,17 +9747,18 @@ function renderTransferDetail(lot, { lastCode = "" } = {}) {
         ${metric("Destino", lot.depositoDestino)}
       </div>
       ${transferDivergenceReportsList(lot)}
+      ${transferMissingPhotosMarkup(lot)}
       <div class="actions">
         ${lot.items.length ? `<a class="button-link" href="/api/transfer-lots/${encodeURIComponent(lot.id)}/files">Baixar arquivos do lote (Excel + fotos)</a>` : ""}
         <button type="button" data-print-transfer-qr="${escapeHtml(lot.id)}" ${!lot.items.length ? "disabled" : ""}>Imprimir QR do agrupamento</button>
         ${lot.bagExit
           ? `<button type="button" data-dispatch-transfer="${escapeHtml(lot.id)}" ${lot.dispatchedAt || cdLocked || !lot.items.length ? "disabled" : ""}>Registrar saida</button>`
-          : `<button type="button" data-release-transfer="${escapeHtml(lot.id)}" ${synced || cdLocked || !lot.items.length ? "disabled" : ""}>${auction ? "Fechar agrupamento" : lot.wmsEnabled ? "Liberar para WMS" : lot.source === "triage" ? "Liberar para aceite" : "Liberar para loja"}</button>`}
+          : `<button type="button" data-release-transfer="${escapeHtml(lot.id)}" ${synced || cdLocked || !lot.items.length || transferItemsMissingPhoto(lot).length ? "disabled" : ""}>${auction ? "Fechar agrupamento" : lot.wmsEnabled ? "Liberar para WMS" : lot.source === "triage" ? "Liberar para aceite" : "Liberar para loja"}</button>`}
         ${bagCloseMissingMarkup(lot)}
         ${lot.bagDestination && lot.status === "open" ? `<button type="button" class="ghost danger" data-delete-bag="${escapeHtml(lot.id)}">Excluir bag</button>` : ""}
         ${auction || lot.bagExit ? "" : `<a class="button-link" href="${escapeHtml(transferReceivePath(lot))}">${lot.wmsEnabled ? "Alocar produto" : lot.source === "triage" ? "Aceitar entrada fisica" : "Abrir conferencia da loja"}</a>`}
       </div>
-      ${blingActions.kit ? `<div class="actions"><label>Preco de venda do lote (R$) <input id="transferKitSalePrice" type="number" min="0.01" step="0.01" inputmode="decimal" placeholder="0,00" /></label><button type="button" data-create-auction-kit="${escapeHtml(lot.id)}" ${!lot.items.length || (auction && lot.status !== "ready_sync") ? "disabled" : ""}>${auction ? synced ? "Lote criado no Bling" : "Criar lote no Bling" : "Transformar em produto no Bling"}</button><small>Kit com estoque virtual e baixa nos componentes. ${auction ? "Feche o agrupamento antes de criar." : "Usa todos os SKUs e quantidades bipadas. Ao criar, a montagem do agrupamento sera encerrada."}</small></div>` : ""}
+      ${blingActions.kit ? `<div class="actions"><label>Preco de venda do lote (R$) <input id="transferKitSalePrice" type="number" min="0.01" step="0.01" inputmode="decimal" placeholder="0,00" /></label><button type="button" data-create-auction-kit="${escapeHtml(lot.id)}" ${!lot.items.length || transferItemsMissingPhoto(lot).length || (auction && lot.status !== "ready_sync") ? "disabled" : ""}>${auction ? synced ? "Lote criado no Bling" : "Criar lote no Bling" : "Transformar em produto no Bling"}</button><small>Kit com estoque virtual e baixa nos componentes. ${auction ? "Feche o agrupamento antes de criar." : "Usa todos os SKUs e quantidades bipadas. Ao criar, a montagem do agrupamento sera encerrada."}</small></div>` : ""}
       <div class="actions ${blingActions.sync ? "" : "hidden"}">
         <button type="button" data-sync-transfer="${escapeHtml(lot.id)}" ${synced || !lot.items.length || !(lot.totalReceived || 0) ? "disabled" : ""}>Enviar transferencia ao Bling</button>
       </div>
@@ -9818,10 +9820,15 @@ async function refreshAgrupamentoCelular() {
   const transferLotId = pareamento.transferLotId;
   pareamento.busy = true;
   try {
-    const response = await api(`/api/transfer-lots/${encodeURIComponent(transferLotId)}`);
-    if (state.agrupamentoCelular !== pareamento || !agrupamentoCelularAtivo() || state.transferScanBusy || !response.lot) return;
-    const assinatura = JSON.stringify(response.lot);
+    const url = `/api/transfer-lots/${encodeURIComponent(transferLotId)}`;
+    const desatualizado = (r) => state.agrupamentoCelular !== pareamento || !agrupamentoCelularAtivo() || state.transferScanBusy || !r.lot;
+    // A consulta a cada 5s vem sem as fotos; o detalhe com fotos so e buscado quando algo mudou.
+    const leve = await api(`${url}?fotos=0`);
+    if (desatualizado(leve)) return;
+    const assinatura = JSON.stringify(leve.lot);
     if (assinatura === pareamento.assinatura) return;
+    const response = await api(url);
+    if (desatualizado(response)) return;
     pareamento.assinatura = assinatura;
     const input = $("#transferScanInput");
     const hadFocus = document.activeElement === input;
@@ -9869,6 +9876,7 @@ async function openAgrupamentoCelular(button) {
       <h3>📱 Bipar pelo celular</h3>
       <img alt="QR code para bipar pelo celular" width="260" height="260" />
       <p>Aponte a camera do celular. O QR vale 10 minutos para conectar; depois o celular continua bipando mesmo com este computador fechado.</p>
+      <p>Os itens sem foto aparecem no celular com o botao Tirar foto.</p>
       <button type="button" class="ghost" data-agrupamento-celular-fechar>Fechar</button>
     </div>`;
     modal.querySelector("img").src = `/api/qr.svg?value=${encodeURIComponent(pareamento.url)}`;
@@ -9933,9 +9941,60 @@ function transferDivergenceTypeLabel(type) {
   })[type] || "Divergencia";
 }
 
+// Trava de foto: so vale com o agrupamento aberto. Quem decide de verdade e o servidor.
+function transferItemsMissingPhoto(lot) {
+  return lot?.status === "open" && !lot.bagExit ? (lot.items || []).filter((item) => item.hasPhoto === false) : [];
+}
+
+function transferMissingPhotosMarkup(lot) {
+  const missing = transferItemsMissingPhoto(lot).length;
+  if (!missing) return "";
+  return `<div class="transfer-missing-photos" role="status">
+    <strong>${missing === 1 ? "Falta foto em 1 item" : `Faltam fotos em ${missing} itens`}. O agrupamento so fecha com todas.</strong>
+    <button type="button" data-agrupamento-celular="${escapeHtml(lot.id)}">📱 Tirar fotos pelo celular</button>
+  </div>`;
+}
+
+function transferItemPhotoActions(item, locked) {
+  if (locked || item.hasPhoto === undefined) return "";
+  if (item.hasPhoto && (item.triageItemId || !item.diagnosisPhoto)) return "";
+  return `<label class="transfer-photo-upload">${item.hasPhoto ? "Trocar foto" : "Adicionar foto"}<input type="file" accept="image/png,image/jpeg,image/webp" data-transfer-photo="${escapeHtml(item.id)}" /></label>`;
+}
+
+async function handleTransferPhotoChange(event) {
+  const input = event.target.closest("[data-transfer-photo]");
+  const file = input?.files?.[0];
+  const transferLotId = state.selectedTransferLotId;
+  if (!file || !transferLotId) return;
+  const show = (text, color = "") => {
+    const message = $("#transferScanMessage");
+    if (message) { message.style.color = color; message.textContent = text; }
+  };
+  input.disabled = true;
+  show("Enviando foto...");
+  try {
+    const photo = await imageFileToDataUrl(file);
+    const response = await api(`/api/transfer-lots/${encodeURIComponent(transferLotId)}/items/${encodeURIComponent(input.dataset.transferPhoto)}/photo`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ photo })
+    });
+    if (state.selectedTransferLotId !== transferLotId) return;
+    renderTransferDetail(response.lot);
+    show("Foto salva.", "#0f766e");
+  } catch (error) {
+    input.disabled = false;
+    input.value = "";
+    show(error.message);
+  }
+}
+
 function transferItemRow(item, synced) {
   const falta = item.falta ?? Math.max(0, Number(item.quantidade || 0) - Number(item.quantidadeConferida || 0));
-  const photo = item.diagnosisPhoto ? `<img class="transfer-row-photo" src="${escapeHtml(triagePhotoList(item.diagnosisPhoto)[0])}" alt="Foto da triagem" />` : "";
+  const photoSrc = triagePhotoList(item.diagnosisPhoto)[0] || item.productPhoto || "";
+  const photo = photoSrc
+    ? `<img class="transfer-row-photo" src="${escapeHtml(photoSrc)}" alt="Foto do item" />`
+    : item.hasPhoto === false && !synced ? '<span class="transfer-no-photo">Sem foto</span>' : "";
   const triageGrouped = Boolean(item.triageItemId);
   return `
     <article class="diverse-row transfer-row">
@@ -9946,6 +10005,7 @@ function transferItemRow(item, synced) {
       <span>${triageGrouped ? item.diagnosisPhoto ? "Sim" : "Nao" : item.quantidadeConferida || 0}</span>
       <span>${triageGrouped ? escapeHtml(triageDiagnosisConditionLabel(item.diagnosisCondition)) : falta}</span>
       <span class="transfer-row-actions">
+        ${transferItemPhotoActions(item, synced)}
         <button type="button" class="danger ghost" data-transfer-decrement="${escapeHtml(item.id)}" ${synced ? "disabled" : ""}>Diminuir</button>
         <button type="button" class="danger ghost" data-transfer-delete="${escapeHtml(item.id)}" ${synced ? "disabled" : ""}>Excluir</button>
       </span>

@@ -65,7 +65,7 @@ export async function diagnosedLaudo(store, { sku = "SKU-BAG", diagnosisConditio
   });
   const item = await store.updateTriageDiagnosis({
     userId: "owner-1", code: created.code, operatorUserId: "operator-1",
-    payload: { diagnosisCondition, diagnosis: "Aprovado", gradeAvaliada: "A" }
+    payload: { diagnosisCondition, diagnosis: "Aprovado", gradeAvaliada: "A", diagnosisPhoto: "data:image/jpeg;base64,/9j/4AAQ" } // sem foto a bag nao fecha
   });
   const transfer = withTransfer
     ? (await store.createOrUpdateTriageTransfer({ userId: "owner-1", item, createdByUserId: "operator-1" })).lot

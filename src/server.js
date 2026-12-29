@@ -195,6 +195,8 @@ import {
   receiveTransferLotScan,
   registerBagDispatch,
   releaseTransferLotForStore,
+  setTransferItemPhoto,
+  transferMissingPhotoRefusal,
   reportTransferLotDivergence,
   reviewCatalogRequest,
   reviewCatalogRequests,
@@ -1064,6 +1066,7 @@ registrarRotasCelularAgrupamento(app, {
   getTransferLotDetail,
   scan: scanTransferLotWithBlingFallback,
   decrement: decrementTransferLotItem,
+  setPhoto: setTransferItemPhoto,
   loadUser: async (userId) => {
     if (userId === ADMIN_USER.id) return ADMIN_USER;
     return publicUserForId(userId);
@@ -1767,7 +1770,7 @@ app.post("/api/transfer-lots", requireAuth, requireTransferAccess, async (req, r
 });
 
 app.get("/api/transfer-lots/:transferLotId", requireAuth, requireTransferViewOrAcceptanceAccess, async (req, res) => {
-  let lot = await getTransferLotDetail(workspaceUserId(req), req.params.transferLotId);
+  let lot = await getTransferLotDetail(workspaceUserId(req), req.params.transferLotId, { photos: req.query.fotos !== "0" });
   if (!lot) return res.status(404).json({ error: "Estrutura de transferencia nao encontrada." });
   if (!req.session.user?.transferAccess) lot = await requireTransferLotAcceptanceDeposit(req, res, lot);
   res.json({ lot });
@@ -1984,6 +1987,17 @@ app.post("/api/public/transfer-lots/:transferLotId/force-receive-scan", requireP
   }
 });
 
+app.post("/api/transfer-lots/:transferLotId/items/:itemId/photo", requireAuth, requireTransferAccess, async (req, res) => {
+  try {
+    const { transferLotId, itemId } = req.params;
+    const result = await setTransferItemPhoto({ userId: workspaceUserId(req), transferLotId, itemId, photo: req.body?.photo });
+    await recordOperatorActivity(req.session.user, "transfer_item_photo", { transferLotId, itemId });
+    res.json(result);
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
 app.post("/api/transfer-lots/:transferLotId/items/:itemId/decrement", requireAuth, requireTransferAccess, async (req, res) => {
   try {
     res.json(await decrementTransferLotItem({ userId: workspaceUserId(req), transferLotId: req.params.transferLotId, itemId: req.params.itemId }));
@@ -2101,6 +2115,9 @@ app.post("/api/transfer-lots/:transferLotId/bling/kit", requireAuth, requireTran
     if (!lot) return res.status(404).json({ error: "Agrupamento nao encontrado." });
     const kitRefusal = bagManualBlingRefusal(lot, "kit");
     if (kitRefusal) return res.status(400).json({ error: kitRefusal });
+    // Criar o kit encerra a montagem: vale a mesma trava de foto do fechamento.
+    const photoRefusal = transferMissingPhotoRefusal(lot);
+    if (photoRefusal) return res.status(409).json({ error: photoRefusal });
     const salePrice = Number(req.body.salePrice);
     if (!Number.isFinite(salePrice) || salePrice <= 0) return res.status(400).json({ error: "Informe um preco de venda maior que zero." });
     const integration = await getRequiredBlingCredentials(userId);

@@ -37,7 +37,7 @@ test("gera e renova ate o teto de 12 h", () => {
 });
 
 async function start(t, overrides = {}) {
-  const calls = { scan: [], decrement: [], activity: [] };
+  const calls = { scan: [], decrement: [], activity: [], photo: [] };
   const estado = { apagado: false };
   let now = 1_000_000;
   const pareamento = criarPareamentoAgrupamento({ agora: () => now });
@@ -60,6 +60,10 @@ async function start(t, overrides = {}) {
     decrement: async (a) => {
       calls.decrement.push(a);
       return { lot };
+    },
+    setPhoto: async (a) => {
+      calls.photo.push(a);
+      return { lot: { ...lot, items: lot.items.map((item) => ({ ...item, hasPhoto: true })) } };
     },
     loadUser: async () => overrides.user === undefined ? { id: "u1", workspaceUserId: "w1" } : overrides.user,
     hasTransferAccess: async () => overrides.access !== false,
@@ -224,4 +228,41 @@ test("desfazer chama decrement com itemId e lote do token", async (t) => {
   assert.deepEqual(s.calls.decrement[0], { userId: "w1", transferLotId: "L1", itemId: "i1" });
   assert.equal(s.calls.activity[0][1], "decrement_transfer_item");
   assert.equal((await res.json()).ok, true);
+});
+
+test("celular recebe os itens sem foto e grava a foto no item do agrupamento do token", async (t) => {
+  const lot = { id: "L1", name: "Lote X", status: "open", items: [
+    { id: "i1", sku: "SKU1", descricao: "Coisa", hasPhoto: false },
+    { id: "i2", sku: "SKU2", descricao: "Outra", hasPhoto: true }
+  ] };
+  const s = await start(t, { lot });
+  const token = await s.gerar();
+  const estado = await (await fetch(`${s.base}/api/celular/agrupamento/${token}`)).json();
+  assert.deepEqual(estado.lot.semFoto, [{ id: "i1", sku: "SKU1", descricao: "Coisa" }]);
+  const foto = "data:image/jpeg;base64,/9j/4AAQ";
+  const res = await s.post(`/api/celular/agrupamento/${token}/foto`, { itemId: "i1", foto, transferLotId: "L2" });
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).lot.semFoto, []);
+  assert.deepEqual(s.calls.photo, [{ userId: "w1", transferLotId: "L1", itemId: "i1", photo: foto }]);
+  assert.equal(s.calls.activity.at(-1)[1], "transfer_item_photo");
+});
+
+test("foto do celular: recusa formato invalido, QR vencido, sem acesso e agrupamento fechado", async (t) => {
+  const foto = "data:image/jpeg;base64,/9j/4AAQ";
+  const s = await start(t);
+  const token = await s.gerar();
+  for (const ruim of ["", "https://x/a.jpg", "data:image/svg+xml;base64,AAAA", null]) {
+    assert.equal((await s.post(`/api/celular/agrupamento/${token}/foto`, { itemId: "i1", foto: ruim })).status, 400);
+  }
+  s.advance(11 * MIN);
+  assert.equal((await s.post(`/api/celular/agrupamento/${token}/foto`, { itemId: "i1", foto })).status, 404);
+  assert.equal(s.calls.photo.length, 0);
+  const semAcesso = await start(t, { access: false });
+  assert.equal((await semAcesso.post(`/api/celular/agrupamento/${await semAcesso.gerar()}/foto`, { itemId: "i1", foto })).status, 403);
+  const mut = { id: "L1", status: "open", items: [] };
+  const fechado = await start(t, { lot: mut });
+  const tokenFechado = await fechado.gerar();
+  mut.status = "waiting_store";
+  assert.equal((await fechado.post(`/api/celular/agrupamento/${tokenFechado}/foto`, { itemId: "i1", foto })).status, 409);
+  assert.equal(fechado.calls.photo.length, 0);
 });
