@@ -8,6 +8,8 @@ export const VALIDADE_MS = 10 * 60_000;
 export const SESSAO_MAX_MS = 12 * 60 * 60_000;
 export const DEBOUNCE_CAMERA_MS = 3000;
 const MAX_ITENS_RESUMO = 20;
+const MAX_FOTO_CHARS = 3 * 1024 * 1024;
+const FOTO_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+=*$/;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -82,6 +84,12 @@ function resumoDoLote(lot) {
       sku: item.sku || "",
       descricao: item.descricao || "",
       quantidade: item.quantidade ?? 1
+    })),
+    // Itens que travam o fechamento: o celular mostra "Tirar foto" em cada um.
+    semFoto: items.filter((item) => item.hasPhoto === false).map((item) => ({
+      id: item.id,
+      sku: item.sku || "",
+      descricao: item.descricao || ""
     }))
   };
 }
@@ -89,7 +97,7 @@ function resumoDoLote(lot) {
 export function registrarRotasCelularAgrupamento(app, deps) {
   const {
     pareamento, requireAuth, requireTransferAccess, workspaceUserId, publicBaseUrl,
-    getTransferLotDetail, scan, decrement, loadUser, hasTransferAccess, recordActivity, publicTokenFromScan,
+    getTransferLotDetail, scan, decrement, setPhoto, loadUser, hasTransferAccess, recordActivity, publicTokenFromScan,
     sendError = (res, error) => res.status(error.status || 400).json({ error: error.message })
   } = deps;
 
@@ -110,7 +118,7 @@ export function registrarRotasCelularAgrupamento(app, deps) {
 
   // Relê o agrupamento: apagado ou liberado encerra a bipagem pelo celular.
   async function exigirLoteAberto(sessao, res) {
-    const lot = await getTransferLotDetail(sessao.workspaceUserId, sessao.transferLotId);
+    const lot = await getTransferLotDetail(sessao.workspaceUserId, sessao.transferLotId, { photos: false });
     if (!lot) {
       res.status(404).json({ error: "Estrutura de transferencia nao encontrada.", vencido: true });
       return null;
@@ -199,6 +207,26 @@ export function registrarRotasCelularAgrupamento(app, deps) {
       const itemId = String(req.body?.itemId || "");
       const result = await decrement({ userId: sessao.workspaceUserId, transferLotId: sessao.transferLotId, itemId });
       await recordActivity(user, "decrement_transfer_item", { transferLotId: sessao.transferLotId, itemId, origem: "celular" });
+      res.json({ ok: true, lot: resumoDoLote(result?.lot) });
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+
+  app.post("/api/celular/agrupamento/:token/foto", async (req, res) => {
+    try {
+      res.set("Cache-Control", "no-store");
+      const sessao = pareamento.usar(req.params.token);
+      if (!sessao) return tokenInvalido(res);
+      const user = await exigirUsuario(req.params.token, sessao, res);
+      if (!user) return;
+      if (!(await exigirLoteAberto(sessao, res))) return;
+      const foto = req.body?.foto;
+      if (typeof foto !== "string" || !FOTO_RE.test(foto)) throw falha("Foto invalida. Envie JPG, PNG ou WebP.", 400);
+      if (foto.length > MAX_FOTO_CHARS) throw falha("Foto grande demais. Tire outra.", 413);
+      const itemId = String(req.body?.itemId || "");
+      const result = await setPhoto({ userId: sessao.workspaceUserId, transferLotId: sessao.transferLotId, itemId, photo: foto });
+      await recordActivity(user, "transfer_item_photo", { transferLotId: sessao.transferLotId, itemId, origem: "celular" });
       res.json({ ok: true, lot: resumoDoLote(result?.lot) });
     } catch (error) {
       sendError(res, error);
