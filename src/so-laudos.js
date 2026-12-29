@@ -17,7 +17,7 @@ function topo(user) {
   return `<form class="card" method="post" action="/sair" style="display:flex;justify-content:space-between;align-items:center;gap:12px">`
     + `<span>${escapeHtml(user.name || "")}</span><button type="submit">Sair</button></form>`
     + `<form class="card" method="get" action="/laudo" style="display:flex;gap:8px">`
-    + `<input name="codigo" required placeholder="Codigo da etiqueta (LAB-...)" aria-label="Codigo da etiqueta" autocomplete="off" style="flex:1;min-width:0;padding:10px;font-size:1rem">`
+    + `<input name="codigo" required placeholder="Etiqueta (LAB-...) ou agrupamento" aria-label="Codigo da etiqueta" autocomplete="off" style="flex:1;min-width:0;padding:10px;font-size:1rem">`
     + `<button type="submit">Ver laudo</button></form>`;
 }
 
@@ -26,8 +26,36 @@ function paginaInicial(user) {
     + `<section class="card"><h1>Laudos</h1><p>Leia o QR Code da etiqueta com a camera do celular ou digite o codigo acima.</p></section>`);
 }
 
+const agrupamentoPath = (id) => `/agrupamento/${encodeURIComponent(id)}`;
+
+async function buscarAgrupamento(findGrouping, user, raw) {
+  let value = "";
+  try { value = decodeURIComponent(String(raw || "")).trim(); } catch { return null; }
+  if (!value || !findGrouping) return null;
+  return (await Promise.resolve().then(() => findGrouping(user.workspaceUserId, value)).catch(() => null)) || null;
+}
+
+// Lista do agrupamento: so nome, SKU, produto, quantidade e link do laudo. Sem deposito, preco, custo nem operador.
+function paginaAgrupamento(user, lot) {
+  const items = lot.items || [];
+  const total = items.reduce((soma, item) => soma + Number(item.quantidade || 0), 0);
+  const linhas = items.map((item) => {
+    const laudo = String(item.triageCode || "").trim();
+    return `<section class="card"><h2 style="font-size:1rem;margin:0 0 6px">${escapeHtml(item.descricao || "Produto")}</h2><dl>`
+      + `<dt>SKU</dt><dd>${escapeHtml(item.sku || item.codigoMl || "")}</dd>`
+      + `<dt>Quantidade</dt><dd>${Number(item.quantidade || 0)}</dd>`
+      + `<dt>Laudo</dt><dd>${laudo ? `<a href="${escapeHtml(laudoPath(laudo))}">${escapeHtml(laudo)}</a>` : "Nao vinculado a este agrupamento"}</dd>`
+      + `</dl></section>`;
+  }).join("");
+  return renderPublicPage(`Agrupamento ${lot.name || ""}`, topo(user)
+    + `<section class="card"><h1>${escapeHtml(lot.name || "Agrupamento")}</h1>`
+    + `<p>${items.length} SKU${items.length === 1 ? "" : "s"} · ${total} un.</p></section>`
+    + (linhas || `<section class="card">Nenhum item neste agrupamento.</section>`));
+}
+
 // refreshUser(req): usuario atual do banco (null se foi excluido). findItem(contaId, codigo): item da triagem ou null.
-export function laudoViewerGate({ refreshUser, findItem, getLabel, onError }) {
+// findGrouping(contaId, idOuNome): agrupamento da conta com os itens, ou null.
+export function laudoViewerGate({ refreshUser, findItem, getLabel, onError, findGrouping = null }) {
   return async (req, res, next) => {
     if (!isLaudoViewer(req.session?.user)) return next();
     try {
@@ -43,10 +71,28 @@ export function laudoViewerGate({ refreshUser, findItem, getLabel, onError }) {
       const publico = /^\/p\/[^/]+(\/foto\/\d+)?$/.test(path);
       if (publico) return next();
 
+      // QR da etiqueta do agrupamento (/transferencias/<id> ou /transferencias/<id>/loja): lista os itens.
+      const qrAgrupamento = /^\/transferencias\/([^/]+)(?:\/loja)?$/.exec(path);
+      if (qrAgrupamento && !req.query.laudo) {
+        const lot = await buscarAgrupamento(findGrouping, user, qrAgrupamento[1]);
+        return res.redirect(302, lot ? agrupamentoPath(lot.id) : "/");
+      }
+      const rotaAgrupamento = /^\/agrupamento\/([^/]+)$/.exec(path);
+      if (rotaAgrupamento) {
+        const lot = await buscarAgrupamento(findGrouping, user, rotaAgrupamento[1]);
+        if (!lot) return res.status(404).type("html").send(renderPublicPage("Agrupamento nao encontrado", `${topo(user)}<section class="card"><h1>Agrupamento nao encontrado.</h1></section>`));
+        return res.type("html").send(paginaAgrupamento(user, lot));
+      }
+
       const rota = /^\/laudo\/([^/]+)(?:\/foto\/(\d+))?$/.exec(path);
       if (rota) {
         let code = "";
         try { code = decodeURIComponent(rota[1]); } catch { /* codigo malformado: nao encontrado */ }
+        // Nome do agrupamento digitado no campo (ex.: REB-211226-11): sem laudo com esse codigo, abre o agrupamento.
+        if (code && !rota[2] && !(await Promise.resolve().then(() => findItem(user.workspaceUserId, code)).catch(() => null))) {
+          const lot = await buscarAgrupamento(findGrouping, user, code);
+          if (lot) return res.redirect(302, agrupamentoPath(lot.id));
+        }
         const laudo = createPublicLaudoHandlers({
           getItem: (value) => (value ? findItem(user.workspaceUserId, value) : null),
           getLabel,
@@ -61,6 +107,8 @@ export function laudoViewerGate({ refreshUser, findItem, getLabel, onError }) {
 
       // Codigo digitado, ou QR interno que carrega o laudo (?laudo=LAB-...).
       const code = String((path === "/laudo" ? req.query.codigo : "") || req.query.laudo || "").trim();
+      const linkAgrupamento = /\/transferencias\/([^/?#]+)/.exec(code);
+      if (linkAgrupamento && !req.query.laudo) return res.redirect(302, `/transferencias/${linkAgrupamento[1]}`);
       if (code) return res.redirect(302, laudoPath(code.split(/[?#]/)[0].split("/").filter(Boolean).pop() || code));
       if (path === "/" || path === "/laudo") return res.type("html").send(paginaInicial(user));
       return res.redirect(302, "/");

@@ -331,7 +331,7 @@ app.use("/api", rememberSessionUser());
 // Aba aberta com um usuario e login trocado em outra aba: recusa antes de gravar no nome errado.
 app.use("/api", sessionUserGuard());
 // Login "So laudos": antes dos arquivos estaticos e de todas as rotas; so passa o que o modulo libera.
-app.use(laudoViewerGate({ refreshUser: refreshSessionUser, findItem: lookupTriageItemByScan, getLabel: laudoLabel }));
+app.use(laudoViewerGate({ refreshUser: refreshSessionUser, findItem: lookupTriageItemByScan, getLabel: laudoLabel, findGrouping: findGroupingForLaudoViewer }));
 clientErrorRoute(app, { tenantIds: config.globalviewTenantIds });
 app.use((req, res, next) => {
   const originalJson = res.json.bind(res);
@@ -4076,6 +4076,17 @@ const OPERATOR_HIDDEN_COST_FIELDS = new Set([
 async function laudoLabel(item) {
   const settings = await getUserTriageTransferSettings(item.userId);
   return findTriageDiagnosisOption(settings, item.diagnosisCondition)?.label || "";
+}
+
+// Login "So laudos": agrupamento da conta pelo id (QR da etiqueta) ou pelo nome exato digitado (ex.: REB-211226-11).
+async function findGroupingForLaudoViewer(userId, value) {
+  const text = String(value || "").trim();
+  if (!text || text.length > 100) return null;
+  const byId = await getTransferLotDetail(userId, text, { photos: false });
+  if (byId) return byId;
+  const wanted = text.toUpperCase();
+  const found = (await listTransferLots(userId, { query: text, limit: 20 })).find((lot) => String(lot.name || "").trim().toUpperCase() === wanted);
+  return found || null;
 }
 
 function triageStatusUrl(req, code) {

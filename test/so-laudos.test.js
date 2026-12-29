@@ -45,6 +45,15 @@ before(async () => {
       laudo({ code: "LAB-20261201-000001", diagnosis: "Tela ok", diagnosisCondition: "OK_VENDA_DIRETA", diagnosedAt: createdAt, diagnosisPhoto: FOTO }),
       laudo({ code: "LAB-20261201-000002", status: "aguardando_teste" }),
       laudo({ code: "LAB-20261201-000003", userId: "outra", diagnosis: "Segredo", diagnosedAt: createdAt })
+    ],
+    transferLots: [
+      { id: "ag1", userId: "dono", name: "REB-211226-11", descricao: "Nota interna XYZ", depositoOrigem: "Geral", depositoDestino: "LANCE360", type: "transferencia", status: "waiting_store", source: "manual", createdAt },
+      { id: "ag2", userId: "outra", name: "OUT-011226-01", depositoOrigem: "Geral", depositoDestino: "RMA", type: "transferencia", status: "open", source: "manual", createdAt }
+    ],
+    transferItems: [
+      { id: "ti1", transferLotId: "ag1", sku: "SKU1", descricao: "TV 50 <b>", quantidade: 1, quantidadeConferida: 0, triageItemId: "LAB-20261201-000001", triageCode: "LAB-20261201-000001", valorUnit: 4321, createdAt },
+      { id: "ti2", transferLotId: "ag1", sku: "ES01L0044", descricao: "Controle PS4", quantidade: 170, quantidadeConferida: 0, createdAt },
+      { id: "ti3", transferLotId: "ag2", sku: "SKU9", descricao: "Segredo da outra", quantidade: 1, quantidadeConferida: 0, createdAt }
     ]
   }));
   const port = await livre();
@@ -96,6 +105,30 @@ test("codigo digitado e QR de transferencia levam ao laudo; o resto volta ao ini
   for (const url of ["/lotes", "/triagem", "/index.html", "/app.js", "/perfil"]) assert.equal(await destino(url), "/", url);
   const inicio = await (await chamar(visitante, "GET", "/")).text();
   assert.ok(inicio.includes("Leia o QR") && !inicio.includes("app.js"));
+});
+
+test("agrupamento abre pelo nome digitado e pelo QR, com itens e link do laudo, sem preco", async () => {
+  const destino = async (url) => (await chamar(visitante, "GET", url)).headers.get("location");
+  assert.equal(await destino("/laudo?codigo=REB-211226-11"), "/laudo/REB-211226-11");
+  assert.equal(await destino("/laudo/reb-211226-11"), "/agrupamento/ag1");
+  assert.equal(await destino("/transferencias/ag1/loja"), "/agrupamento/ag1");
+  assert.equal(await destino("/transferencias/ag1"), "/agrupamento/ag1");
+  assert.equal(await destino(`/laudo?codigo=${encodeURIComponent("https://x.com/transferencias/ag1/loja")}`), "/transferencias/ag1");
+  const res = await chamar(visitante, "GET", "/agrupamento/ag1");
+  const html = await res.text();
+  assert.equal(res.status, 200);
+  for (const bom of ["REB-211226-11", "2 SKUs", "171 un.", "TV 50 &lt;b&gt;", "ES01L0044", "Controle PS4", "170", "/laudo/LAB-20261201-000001", "Nao vinculado a este agrupamento"]) assert.ok(html.includes(bom), bom);
+  for (const ruim of ["4321", "1234", "app.js", "Geral", "LANCE360", "Nota interna XYZ"]) assert.ok(!html.includes(ruim), ruim);
+});
+
+test("agrupamento de outra conta ou inexistente nao abre", async () => {
+  for (const url of ["/agrupamento/ag2", "/agrupamento/nada", "/agrupamento/%E0%A4%A"]) {
+    const res = await chamar(visitante, "GET", url);
+    assert.ok([400, 404].includes(res.status), `${url} ${res.status}`);
+    assert.ok(!(await res.text()).includes("Segredo"));
+  }
+  assert.equal((await chamar(visitante, "GET", "/laudo/OUT-011226-01")).status, 404);
+  assert.equal((await chamar(visitante, "GET", "/transferencias/ag2/loja")).headers.get("location"), "/");
 });
 
 test("toda rota da API e toda escrita do server.js respondem 403, sem mudar o banco", async () => {
