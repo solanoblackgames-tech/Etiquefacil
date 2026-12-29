@@ -2898,7 +2898,7 @@ h3 {
   display: grid;
   font-family: Arial, sans-serif;
   gap: 2.2mm;
-  grid-template-rows: auto minmax(12mm, auto) auto 1fr;
+  grid-template-rows: auto minmax(12mm, auto) auto auto 1fr;
   height: 150mm;
   overflow: hidden;
   overflow-wrap: anywhere;
@@ -3026,10 +3026,42 @@ h3 {
   overflow-wrap: anywhere;
 }
 
+/* Checklist para marcar a caneta: quadrado de 5 mm, borda preta grossa para a impressora termica. */
+.triage-label-complete-checklist {
+  border-bottom: 0.3mm solid #111;
+  display: flex;
+  justify-content: space-between;
+  min-width: 0;
+  padding-bottom: 2.2mm;
+}
+
+.triage-label-complete-checklist div {
+  align-items: center;
+  display: flex;
+  gap: 1.2mm;
+}
+
+.triage-label-complete-checklist i {
+  border: 0.45mm solid #111;
+  box-sizing: border-box;
+  flex: none;
+  height: 5mm;
+  width: 5mm;
+}
+
+.triage-label-complete-checklist strong {
+  font-size: 11.5px;
+  font-weight: 900;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* Com 4 codigos falta altura: cada bloco encolhe igual e corta so a altura das barras (a largura, que o leitor usa, nao muda). */
 .triage-label-complete-codes {
-  align-content: space-evenly;
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 1.6mm;
+  justify-content: space-evenly;
   min-width: 0;
   overflow: hidden;
 }
@@ -3037,8 +3069,13 @@ h3 {
 .triage-label-complete-barcode {
   border-bottom: 0.2mm solid #cbd5e1;
   display: grid;
+  flex: 0 1 auto;
   gap: 0.8mm;
+  grid-template-columns: minmax(0, 1fr);
+  min-height: 0;
   min-width: 0;
+  overflow: clip;
+  overflow-clip-margin: content-box;
   padding-bottom: 1.2mm;
 }
 
